@@ -1,20 +1,20 @@
+pub mod audit;
+pub mod canonical;
 pub mod cli;
 pub mod config;
-pub mod session_import;
-pub mod canonical;
-pub mod repo_snapshot;
-pub mod provider_health;
 pub mod exporters;
-pub mod native_session;
-pub mod audit;
 pub mod fs_util;
+pub mod native_session;
+pub mod provider_health;
+pub mod repo_snapshot;
+pub mod session_import;
 
 use clap::Parser;
 use std::fs;
 
 fn main() -> anyhow::Result<()> {
     let cli = cli::Cli::parse();
-    
+
     match cli.command {
         cli::Commands::Migrate {
             session,
@@ -28,10 +28,16 @@ fn main() -> anyhow::Result<()> {
             native_install,
             native_home,
         } => run_migration(
-            session, project, out, source, targets,
-            provider_health, provider_health_file,
+            session,
+            project,
+            out,
+            source,
+            targets,
+            provider_health,
+            provider_health_file,
             provider_health_cache_file,
-            native_install, native_home,
+            native_install,
+            native_home,
         ),
         cli::Commands::Health {
             source,
@@ -40,7 +46,11 @@ fn main() -> anyhow::Result<()> {
             provider_health_file,
             provider_health_cache_file,
         } => run_health(
-            source, out, provider_health, provider_health_file, provider_health_cache_file,
+            source,
+            out,
+            provider_health,
+            provider_health_file,
+            provider_health_cache_file,
         ),
     }
 }
@@ -60,29 +70,40 @@ fn run_migration(
     println!("🚀 Agent Airlift Demo");
     println!("Source: {}", source);
     println!("Targets: {}", targets.join(", "));
-    
+
     // Load configuration
     let config = config::Config::from_cli(
-        session, project, out, source, targets, provider_health.clone(), provider_health_file.clone(),
+        session,
+        project,
+        out,
+        source,
+        targets,
+        provider_health.clone(),
+        provider_health_file.clone(),
     )?;
-    
+
     // Create output directories
     config.create_output_dirs()?;
     println!("📁 Output directory: {}", config.output_dir.display());
-    
+
     // 1. Import session
     println!("📥 Importing session...");
     let (turns, mut diagnostics) = session_import::import_session(&config.session_path)?;
-    println!("   Parsed {} turns ({} format, confidence {:.2})",
-        diagnostics.turns_imported, diagnostics.detected_format, diagnostics.format_confidence);
+    println!(
+        "   Parsed {} turns ({} format, confidence {:.2})",
+        diagnostics.turns_imported, diagnostics.detected_format, diagnostics.format_confidence
+    );
     if !diagnostics.warnings.is_empty() {
-        println!("   ⚠️  {} warnings during import", diagnostics.warnings.len());
+        println!(
+            "   ⚠️  {} warnings during import",
+            diagnostics.warnings.len()
+        );
     }
-    
+
     // Save raw session
     let raw_session_path = config.output_dir.join("raw/source-session.jsonl");
     fs::copy(&config.session_path, raw_session_path)?;
-    
+
     // 2. Create repo snapshot
     println!("📦 Creating repository snapshot...");
     let output_exclude = if config.output_dir.is_absolute() {
@@ -90,25 +111,30 @@ fn run_migration(
     } else {
         std::env::current_dir()?.join(&config.output_dir)
     };
-    let repo_snapshot = repo_snapshot::create_repo_snapshot_with_excludes(&config.project_path, &[output_exclude])?;
+    let repo_snapshot =
+        repo_snapshot::create_repo_snapshot_with_excludes(&config.project_path, &[output_exclude])?;
     fs_util::write_json_pretty(
         &config.output_dir.join("raw/repo-snapshot.json"),
         &repo_snapshot,
     )?;
-    
+
     // 3. Load provider health
     println!("🏥 Loading provider health...");
     let (provider_health_data, health_warnings) = if provider_health == "marginlab" {
         let tracker_url = provider_health::default_tracker_url(&config.source_provider)
-            .ok_or_else(|| anyhow::anyhow!(
-                "No default Marginlab tracker URL for provider '{}'",
-                config.source_provider
-            ))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "No default Marginlab tracker URL for provider '{}'",
+                    config.source_provider
+                )
+            })?;
         let cfg = provider_health::MarginlabConfig {
             provider: &config.source_provider,
             tracker_url,
         };
-        let cache_path = provider_health_cache_file.as_deref().map(std::path::Path::new);
+        let cache_path = provider_health_cache_file
+            .as_deref()
+            .map(std::path::Path::new);
         let (health, raw_marginlab, warnings) =
             provider_health::load_provider_health_marginlab(&cfg, cache_path);
         if provider_health::should_write_raw_marginlab() {
@@ -126,7 +152,7 @@ fn run_migration(
         &config.output_dir.join("raw/provider-health.json"),
         &provider_health_data,
     )?;
-    
+
     // 4. Normalize session
     println!("🔄 Normalizing session...");
     let (canonical_turns, canonical_warnings, dropped_fields) =
@@ -135,17 +161,18 @@ fn run_migration(
         &config.output_dir.join("normalized/canonical-session.json"),
         &serde_json::to_value(&canonical_turns)?,
     )?;
-    
+
     // 5. Create replay session
     println!("🎬 Creating replay session...");
-    let replay_lines: Vec<String> = canonical_turns.iter().map(|turn| {
-        replay_line(turn)
-    }).collect();
+    let replay_lines: Vec<String> = canonical_turns
+        .iter()
+        .map(|turn| replay_line(turn))
+        .collect();
     fs_util::write_jsonl(
         &config.output_dir.join("replay/agent-airlift.session.jsonl"),
         &replay_lines,
     )?;
-    
+
     // 6. Export for each target
     println!("📤 Exporting for targets...");
     for target in &config.target_providers {
@@ -161,7 +188,12 @@ fn run_migration(
     let exports_dir = config.output_dir.join("exports");
     for target in &config.target_providers {
         if let Some(res) = native_session::install_native(
-            target, &canonical_turns, &config.project_path, &home, &exports_dir, !native_install,
+            target,
+            &canonical_turns,
+            &config.project_path,
+            &home,
+            &exports_dir,
+            !native_install,
         )? {
             if native_install {
                 println!("✅ Native {} session: {}", target, res.path.display());
@@ -175,7 +207,7 @@ fn run_migration(
             }
         }
     }
-    
+
     // 7. Create handoff documentation
     println!("📝 Creating handoff documentation...");
     let handoff_ctx = exporters::HandoffContext {
@@ -184,8 +216,12 @@ fn run_migration(
         repo_snapshot: Some(&repo_snapshot),
         provider_health: Some(&provider_health_data),
     };
-    exporters::create_handoff_docs(&canonical_turns, &handoff_ctx, &config.output_dir.join("exports"))?;
-    
+    exporters::create_handoff_docs(
+        &canonical_turns,
+        &handoff_ctx,
+        &config.output_dir.join("exports"),
+    )?;
+
     // 8. Create audit reports
     println!("📊 Creating audit reports...");
     diagnostics.warnings.extend(health_warnings);
@@ -204,13 +240,16 @@ fn run_migration(
         &config.target_providers,
         &config.output_dir,
     )?;
-    
+
     // Summary
     println!("\n✅ Demo completed successfully!");
     println!("📊 Summary:");
     println!("   - Turns processed: {}", canonical_turns.len());
     println!("   - Import warnings: {}", diagnostics.warnings.len());
-    println!("   - Targets exported: {}", config.target_providers.join(", "));
+    println!(
+        "   - Targets exported: {}",
+        config.target_providers.join(", ")
+    );
     println!("   - Output location: {}", config.output_dir.display());
 
     Ok(())
@@ -219,7 +258,8 @@ fn run_migration(
 fn replay_line(turn: &canonical::CanonicalTurn) -> String {
     serde_json::json!({
         "type": "airlift_replay_record",
-        "replayable": matches!(turn.role.as_str(), "user" | "assistant"),
+        "replayable": matches!(turn.role.as_str(), "user" | "assistant" | "tool")
+            && turn.metadata["airlift"]["excluded_reason"].is_null(),
         "record_type": turn.record_type,
         "canonical_sha256": turn.canonical_sha256,
         "canonical": turn,
@@ -235,22 +275,25 @@ fn run_health(
     provider_health_cache_file: Option<String>,
 ) -> anyhow::Result<()> {
     let (health, warnings) = if provider_health == "marginlab" {
-        let tracker_url = provider_health::default_tracker_url(&source)
-            .ok_or_else(|| anyhow::anyhow!(
-                "No default Marginlab tracker URL for provider '{}'",
-                source
-            ))?;
+        let tracker_url = provider_health::default_tracker_url(&source).ok_or_else(|| {
+            anyhow::anyhow!("No default Marginlab tracker URL for provider '{}'", source)
+        })?;
         let cfg = provider_health::MarginlabConfig {
             provider: &source,
             tracker_url,
         };
-        let cache_path = provider_health_cache_file.as_deref().map(std::path::Path::new);
+        let cache_path = provider_health_cache_file
+            .as_deref()
+            .map(std::path::Path::new);
         let (health, _raw, warnings) =
             provider_health::load_provider_health_marginlab(&cfg, cache_path);
         (health, warnings)
     } else {
         let file_path = provider_health_file.as_deref().map(std::path::Path::new);
-        (provider_health::load_provider_health(&provider_health, file_path)?, vec![])
+        (
+            provider_health::load_provider_health(&provider_health, file_path)?,
+            vec![],
+        )
     };
 
     let out_dir = std::path::PathBuf::from(&out);

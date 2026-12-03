@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 /// calls/results, timestamps, provenance). It deliberately does NOT attempt to
 /// reconstruct any model hidden state or chain-of-thought — that information is
 /// not present in exported sessions and is not invented here.
-#[derive(Debug, Default, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct CanonicalTurn {
     pub id: String,
     pub role: String,

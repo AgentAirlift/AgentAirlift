@@ -235,3 +235,146 @@ fn migration_pipeline_exports_canonical_sidecars_idempotently_for_all_targets() 
     let gate = read_json(&out.join("audit/ci-gate.json"));
     assert_eq!(gate["checks"]["exports_match_canonical"], true);
 }
+
+#[test]
+fn codex_migration_hands_off_only_surviving_history_and_preserves_tools() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let session = temp.path().join("modern.jsonl");
+    let project = temp.path().join("project");
+    let out = temp.path().join("out");
+    fs::create_dir(&project).unwrap();
+    let records = vec![
+        json!({"type":"session_meta", "payload":{"history_mode":"paginated"}}),
+        json!({"type":"turn_context", "payload":{"model":"source-test-model"}}),
+        json!({"type":"response_item", "payload":{"type":"message", "role":"user", "content":[{"type":"input_text", "text":"discarded original objective"}]}}),
+        json!({"type":"compacted", "payload":{"window_number":1, "replacement_history":[{"type":"message", "role":"user", "content":[{"type":"input_text", "text":"Current objective: preserve tools"}]}]}}),
+        json!({"type":"response_item", "payload":{"type":"message", "role":"user", "content":[{"type":"input_text", "text":"discarded late objective"}]}}),
+        json!({"type":"event_msg", "payload":{"type":"thread_rolled_back", "num_turns":1}}),
+        json!({"type":"response_item", "payload":{"type":"function_call", "call_id":"call_1", "name":"exec_command", "arguments":"{\"cmd\":\"cargo test\"}"}}),
+        json!({"type":"response_item", "payload":{"type":"function_call_output", "call_id":"call_1", "output":"Tests passed"}}),
+        json!({"type":"response_item", "payload":{"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":"Validation complete"}]}}),
+    ];
+    fs::write(
+        &session,
+        records
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_agent-airlift"))
+        .args([
+            "migrate",
+            "--source",
+            "codex",
+            "--targets",
+            "claude-code,codex,kiro",
+            "--provider-health",
+            "none",
+        ])
+        .arg("--session")
+        .arg(&session)
+        .arg("--project")
+        .arg(&project)
+        .arg("--out")
+        .arg(&out)
+        .arg("--native-home")
+        .arg(temp.path().join("home"))
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for path in [
+        "exports/HANDOFF.md",
+        "exports/AGENTS.md",
+        "exports/.kiro/specs/agent-airlift-handoff/requirements.md",
+    ] {
+        let text = fs::read_to_string(out.join(path)).unwrap();
+        assert!(
+            text.contains("Current objective: preserve tools"),
+            "{path}: {text}"
+        );
+        assert!(
+            !text.contains("discarded original objective"),
+            "{path}: {text}"
+        );
+        assert!(!text.contains("discarded late objective"), "{path}: {text}");
+    }
+    let canonical = read_json(&out.join("normalized/canonical-session.json"));
+    assert!(canonical
+        .to_string()
+        .contains("discarded original objective"));
+    assert!(canonical.to_string().contains("discarded late objective"));
+    let replay = read_jsonl(&out.join("replay/agent-airlift.session.jsonl"));
+    assert!(replay
+        .iter()
+        .filter(|r| r["canonical"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("discarded"))
+        .all(|r| r["replayable"] == false));
+    let native_path = fs::read_dir(out.join("exports/native/claude-code"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let native = read_jsonl(&native_path);
+    let blocks: Vec<&Value> = native
+        .iter()
+        .filter_map(|r| r["message"]["content"].as_array())
+        .flatten()
+        .collect();
+    assert!(blocks
+        .iter()
+        .any(|b| b["type"] == "tool_use" && b["input"]["cmd"] == "cargo test"));
+    assert!(blocks
+        .iter()
+        .any(|b| b["type"] == "tool_result" && b.to_string().contains("Tests passed")));
+    assert!(native
+        .iter()
+        .any(|r| r["message"]["model"] == "source-test-model"));
+    assert_eq!(read_json(&out.join("audit/ci-gate.json"))["passed"], true);
+}
+
+#[test]
+fn handoff_handles_multibyte_text_at_preview_boundary() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = temp.path().join("unicode.jsonl");
+    let project = temp.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let text = format!("{}é完了", "x".repeat(199));
+    fs::write(
+        &session,
+        serde_json::json!({"role":"user", "content":text}).to_string(),
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_agent-airlift"))
+        .args([
+            "migrate",
+            "--source",
+            "flat",
+            "--targets",
+            "claude-code",
+            "--provider-health",
+            "none",
+        ])
+        .arg("--session")
+        .arg(&session)
+        .arg("--project")
+        .arg(&project)
+        .arg("--out")
+        .arg(temp.path().join("out"))
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}

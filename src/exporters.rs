@@ -99,6 +99,12 @@ fn export_kiro(turns: &[CanonicalTurn], output_dir: &std::path::Path) -> anyhow:
 
     crate::fs_util::write_json_pretty(&output_dir.join("kiro-session.json"), &kiro_session)?;
 
+    let active: Vec<CanonicalTurn> = turns
+        .iter()
+        .filter(|t| t.metadata["airlift"]["excluded_reason"].is_null())
+        .cloned()
+        .collect();
+    let turns = active.as_slice();
     // Create Kiro spec files
     let spec_dir = output_dir.join(".kiro/specs/agent-airlift-handoff");
     std::fs::create_dir_all(&spec_dir)?;
@@ -181,10 +187,10 @@ fn current_objective(turns: &[CanonicalTurn]) -> String {
 
 fn short_text(text: &str, limit: usize) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.len() <= limit {
+    if collapsed.chars().count() <= limit {
         collapsed
     } else {
-        format!("{}...", &collapsed[..limit])
+        format!("{}...", collapsed.chars().take(limit).collect::<String>())
     }
 }
 
@@ -399,10 +405,14 @@ fn extract_commands(turns: &[CanonicalTurn]) -> Vec<String> {
         if let Some(calls) = t.tool_calls.as_array() {
             for c in calls {
                 let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                if name.eq_ignore_ascii_case("bash") || name.eq_ignore_ascii_case("shell") {
+                let short_name = name.rsplit('.').next().unwrap_or(name);
+                if ["bash", "shell", "exec_command", "shell_command"]
+                    .iter()
+                    .any(|known| short_name.eq_ignore_ascii_case(known))
+                {
                     if let Some(cmd) = c
                         .get("input")
-                        .and_then(|i| i.get("command"))
+                        .and_then(|i| i.get("command").or_else(|| i.get("cmd")))
                         .and_then(|v| v.as_str())
                     {
                         push(cmd, &mut out);
@@ -435,7 +445,7 @@ fn extract_errors(turns: &[CanonicalTurn]) -> Vec<String> {
             let l = line.trim().to_lowercase();
             if l.contains("error") || l.contains("failed") || l.contains("panic") {
                 let snippet = line.trim();
-                let entry = format!("- {}", &snippet[..snippet.len().min(120)]);
+                let entry = format!("- {}", snippet.chars().take(120).collect::<String>());
                 if !out.contains(&entry) {
                     out.push(entry);
                 }
@@ -459,7 +469,7 @@ fn work_completed(turns: &[CanonicalTurn]) -> Vec<String> {
                 "{}. [{}] {}",
                 i + 1,
                 t.id,
-                &preview[..preview.len().min(100)]
+                preview.chars().take(100).collect::<String>()
             )
         })
         .collect()
@@ -474,7 +484,7 @@ fn next_task(turns: &[CanonicalTurn]) -> String {
     match (last_user, last_turn) {
         (Some(u), Some(last)) if last.role == "assistant" => {
             // Last user request was followed by an assistant reply — likely completed.
-            let preview = &u.content[..u.content.len().min(80)];
+            let preview = u.content.chars().take(80).collect::<String>();
             format!(
                 "Validate the completed task (\"{}\"), then continue with the next user request.",
                 preview
@@ -482,7 +492,7 @@ fn next_task(turns: &[CanonicalTurn]) -> String {
         }
         (Some(u), _) => {
             // Last turn is a user message — still open.
-            u.content[..u.content.len().min(200)].to_string()
+            u.content.chars().take(200).collect::<String>()
         }
         (None, _) => "No user turns found. Review session and determine next action.".into(),
     }
@@ -496,6 +506,12 @@ pub fn create_handoff_docs(
     output_dir: &std::path::Path,
 ) -> anyhow::Result<()> {
     std::fs::create_dir_all(output_dir)?;
+    let active: Vec<CanonicalTurn> = turns
+        .iter()
+        .filter(|t| t.metadata["airlift"]["excluded_reason"].is_null())
+        .cloned()
+        .collect();
+    let turns = active.as_slice();
 
     let objective = first_user_content(turns);
     let files = repo_file_list(ctx.repo_snapshot);
@@ -587,7 +603,7 @@ Use them to seed a fresh session in the target tool, alongside this handoff.
         health = health,
         objective = objective_summary,
         turn_count = turns.len(),
-        last_user = &last_user[..last_user.len().min(200)],
+        last_user = last_user.chars().take(200).collect::<String>(),
         files_section = files_section,
         records = records_section(&handoff_records),
         commands = commands.join("\n"),
@@ -1072,5 +1088,42 @@ mod tests {
             "Next task should be validation-oriented, got: {}",
             next_line
         );
+    }
+    #[test]
+    fn text_preview_does_not_split_multibyte_characters() {
+        let text = format!("{}é more text", "x".repeat(239));
+        let preview = short_text(&text, 240);
+        assert!(preview.ends_with("é..."));
+    }
+
+    #[test]
+    fn handoff_recognizes_codex_shell_command_inputs() {
+        let turn = CanonicalTurn {
+            role: "assistant".into(),
+            tool_calls: serde_json::json!([{"type":"tool_use", "name":"functions.exec_command", "input":{"cmd":"cargo test"}}]),
+            ..Default::default()
+        };
+        assert!(extract_commands(&[turn])
+            .iter()
+            .any(|s| s.contains("cargo test")));
+    }
+
+    #[test]
+    fn handoff_sections_handle_unicode_at_all_preview_limits() {
+        for length in [79, 99, 119, 199] {
+            let user = CanonicalTurn {
+                role: "user".into(),
+                content: format!("{}é", "x".repeat(length)),
+                ..Default::default()
+            };
+            let assistant = CanonicalTurn {
+                role: "assistant".into(),
+                content: format!("error {}é", "x".repeat(length - 6)),
+                ..Default::default()
+            };
+            assert!(!next_task(&[user]).is_empty());
+            assert!(!extract_errors(std::slice::from_ref(&assistant)).is_empty());
+            assert!(!work_completed(&[assistant]).is_empty());
+        }
     }
 }
