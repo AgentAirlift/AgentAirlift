@@ -178,6 +178,14 @@ For Codex and Claude Code, native-shaped copies are generated under
 and tool-call/result pairing before writing. Missing results and unsupported
 content are explicitly labeled; the original data stays in the canonical archive.
 Codex exports include model-visible user messages and structured tool records.
+Qualified tool identities and search definitions are preserved. Inline PNG, JPEG,
+GIF, and WebP images must decode locally within size and memory limits before
+being included; invalid or unsupported images become omission notices.
+
+When no replayable content survives, migration succeeds with archival exports and
+handoff documents, without creating an empty native session. `audit/ci-gate.json`
+records native export paths from the current run, or `null` for an archival-only
+target; files from earlier runs do not count toward validation.
 
 Installation into an agent's session store is explicitly opt-in. New session files
 are created exclusively with private permissions; existing files are not overwritten.
@@ -198,7 +206,13 @@ agent-airlift demo \
 Compacted or rolled-back Codex records remain in the audit archive but are excluded
 from active handoffs and native replay. Import diagnostics report malformed control
 records and unsupported content. Plaintext legacy compactions use their surviving
-summary; encrypted content remains opaque and is never reconstructed.
+summary. Surviving summaries and developer context are included in replay and
+preserved in full in handoff documents; encrypted content remains opaque and is
+never reconstructed.
+
+Claude plugin discovery verifies the recorded project directory before selecting
+the newest transcript. Sessions with missing or conflicting directory metadata
+can still be supplied explicitly with `--session`.
 
 Native output is checked locally, without launching or contacting the destination
 agent. Migration does not count tokens through a remote API or automatically shorten
