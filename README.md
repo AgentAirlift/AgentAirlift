@@ -118,7 +118,9 @@ Pairing is cross-tool: the Claude plugin checks `claude-code` and airlifts to
 | Data | Behavior |
 |------|----------|
 | User and assistant turns | Converted into canonical turns with stable hashes |
-| Tool calls and tool results | Captured as structured blocks where present |
+| Tool calls and tool results | Structured calls, arguments, and outputs survive imports and native exports |
+| Codex compaction and rollback | Surviving history is used for resume; superseded and undone records remain in the canonical archive |
+| Images and agent messages | Preserved in canonical data; supported inline images and readable agent messages are carried into native history |
 | Unknown source fields | Preserved in metadata instead of silently dropped |
 | Malformed JSONL rows | Recorded as structured warnings; importer does not panic |
 | Claude compact summaries | Provenance-marked as summaries instead of lost |
@@ -138,7 +140,7 @@ Detected format and confidence are recorded in `audit/import-diagnostics.json`.
 | Format | Shape |
 |--------|-------|
 | `claude-code` | `{type, message:{role, content: string | blocks}}`; tool_use / tool_result blocks captured; compact continuation summaries are provenance-marked as `summary`; meta and unknown records are preserved instead of dropped |
-| `codex` | `session_meta` + `event_msg` user/agent rows + deduped `response_item` rows |
+| `codex` | Message/event mirrors, function/custom/search tools, agent messages, compaction replacement histories, and rollback events; event-only legacy transcripts remain supported |
 | `flat` | `{id, role, content, timestamp, ...}` with unknown fields preserved |
 
 Realistic fixtures live in `examples/sessions/`.
@@ -171,8 +173,16 @@ Target exports under `exports/` are readable, deterministic representations of
 the session, not guaranteed native session files. Use `HANDOFF.md`, `AGENTS.md`,
 and the target-shaped exports to seed a fresh session in the destination tool.
 
-For Codex and Claude Code, `--native-install` can install native-shaped session
-files, but this is explicitly opt-in:
+For Codex and Claude Code, native-shaped copies are generated under
+`exports/native/`. Claude exports validate message envelopes, parent chains,
+and tool-call/result pairing before writing. Missing results and unsupported
+content are explicitly labeled; the original data stays in the canonical archive.
+Codex exports include model-visible user messages and structured tool records.
+
+Installation into an agent's session store is explicitly opt-in. New session files
+are created exclusively with private permissions; existing files are not overwritten.
+Repeat installs reuse only compatible exports for the same history and project:
+
 
 ```bash
 agent-airlift demo \
@@ -184,6 +194,16 @@ agent-airlift demo \
   --provider-health none \
   --native-install
 ```
+
+Compacted or rolled-back Codex records remain in the audit archive but are excluded
+from active handoffs and native replay. Import diagnostics report malformed control
+records and unsupported content. Plaintext legacy compactions use their surviving
+summary; encrypted content remains opaque and is never reconstructed.
+
+Native output is checked locally, without launching or contacting the destination
+agent. Migration does not count tokens through a remote API or automatically shorten
+the surviving conversation. Large histories may exceed the destination's context
+window; native resume compatibility depends on the installed agent version.
 
 ## FAQ
 

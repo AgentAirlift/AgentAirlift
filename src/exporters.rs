@@ -30,7 +30,7 @@ fn export_claude_code(turns: &[CanonicalTurn], output_dir: &std::path::Path) -> 
         "_meta": "agent-airlift-export",
         "format": "claude-code-like",
         "resume_compatible": false,
-        "note": "Readable export. A native resume-compatible session is installed under ~/.claude/projects and exports/native/claude-code/."
+        "note": "Readable export. Native-shaped copies are in exports/native/claude-code/; --native-install opts into installation."
     }).to_string()];
     for turn in turns {
         let line = json!({
@@ -57,7 +57,7 @@ fn export_codex(turns: &[CanonicalTurn], output_dir: &std::path::Path) -> anyhow
         "_meta": "agent-airlift-export",
         "format": "codex-like",
         "resume_compatible": false,
-        "note": "Readable export. A native resume-compatible rollout is installed under ~/.codex/sessions and exports/native/codex/."
+        "note": "Readable export. Native-shaped copies are in exports/native/codex/; --native-install opts into installation."
     }).to_string()];
     for turn in turns {
         let line = json!({
@@ -586,9 +586,11 @@ Read AGENTS.md for full context, then continue where the session left off.
 ```
 
 ## Resume Compatibility
-Target exports under `exports/` are readable, deterministic representations of the
-session — not native session files. Native `resume` compatibility is not guaranteed.
-Use them to seed a fresh session in the target tool, alongside this handoff.
+Readable target exports preserve the canonical archive, including inactive history.
+Native-shaped copies under `exports/native/` contain the surviving conversation;
+installation requires `--native-install`. Native resume depends on the destination
+agent version and context window. No remote token counting or automatic truncation
+is performed. Use this handoff to seed a fresh session when needed.
 
 ## Evidence / Source Artifacts
 - `raw/source-session.jsonl` — original session
