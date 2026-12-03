@@ -17,14 +17,44 @@ session="$(
   python3 - "$HOME/.claude/projects" "$PROJECT_CWD" <<'PY'
 import re
 import sys
+import json
+import os
 from pathlib import Path
 
-root = Path(sys.argv[1]) / re.sub(r"[^a-zA-Z0-9]", "-", sys.argv[2])
+project = os.path.realpath(sys.argv[2])
+root = Path(sys.argv[1]) / re.sub(r"[^a-zA-Z0-9]", "-", project)
+
+def belongs_to_project(path):
+    # Encoding is lossy: acme.app and acme_app share a directory. Require
+    # recorded, absolute cwd evidence and reject conflicting project records.
+    found = False
+    try:
+        with path.open(encoding="utf-8") as transcript:
+            for line in transcript:
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(record, dict) or "cwd" not in record:
+                    continue
+                cwd = record["cwd"]
+                if not isinstance(cwd, str) or not os.path.isabs(cwd):
+                    return False
+                if os.path.realpath(cwd) != project:
+                    return False
+                found = True
+    except (OSError, UnicodeError, ValueError):
+        return False
+    return found
+
 candidates = []
 if root.exists():
     for path in root.glob("*.jsonl"):
-        if path.is_file():
-            candidates.append((path.stat().st_mtime, str(path)))
+        if path.is_file() and belongs_to_project(path):
+            try:
+                candidates.append((path.stat().st_mtime, str(path)))
+            except OSError:
+                continue
 if candidates:
     print(max(candidates)[1])
 PY

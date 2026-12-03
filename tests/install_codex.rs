@@ -264,7 +264,11 @@ fn claude_migrate_canonicalizes_cwd_before_selecting_session() {
     let session_dir = home.join(".claude/projects").join(project_key);
     fs::create_dir_all(&session_dir).expect("session dir");
     let session = session_dir.join("session.jsonl");
-    fs::write(&session, "{}\n").expect("session");
+    fs::write(
+        &session,
+        serde_json::json!({"type":"user", "cwd":link}).to_string(),
+    )
+    .expect("session");
     let fake = write_fake_agent_airlift(&bin_dir, &log_path);
 
     let command = format!("cd \"$1\" && \"$2\" codex");
@@ -476,7 +480,11 @@ fn claude_migrate_finds_projects_with_punctuation_and_unicode() {
     let sessions = home.join(".claude/projects").join(encoded);
     fs::create_dir_all(&sessions).unwrap();
     let session = sessions.join("session.jsonl");
-    fs::write(&session, "{\"type\":\"user\"}\n").unwrap();
+    fs::write(
+        &session,
+        serde_json::json!({"type":"user", "cwd":cwd}).to_string(),
+    )
+    .unwrap();
     let log = temp.path().join("args.log");
     let fake = write_fake_agent_airlift(&temp.path().join("bin"), &log);
     let output = Command::new("bash")
@@ -495,4 +503,110 @@ fn claude_migrate_finds_projects_with_punctuation_and_unicode() {
     assert!(fs::read_to_string(log)
         .unwrap()
         .contains(session.to_str().unwrap()));
+}
+
+#[test]
+fn claude_migrate_disambiguates_colliding_project_buckets_by_recorded_cwd() {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let project = temp.path().join("acme.app");
+    let other = temp.path().join("acme_app");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&other).unwrap();
+    let encode = |path: &std::path::Path| {
+        path.canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+    };
+    assert_eq!(encode(&project), encode(&other));
+    let bucket = home.join(".claude/projects").join(encode(&project));
+    fs::create_dir_all(&bucket).unwrap();
+    let correct = bucket.join("correct.jsonl");
+    let wrong = bucket.join("wrong.jsonl");
+    fs::write(
+        &correct,
+        format!(
+            "{{\"type\":\"file-history-snapshot\"}}\n{}\n",
+            serde_json::json!({"type":"user", "cwd":project.canonicalize().unwrap()})
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &wrong,
+        serde_json::json!({"type":"user", "cwd":other.canonicalize().unwrap()}).to_string(),
+    )
+    .unwrap();
+    touch_at(&correct, "202601011200");
+    touch_at(&wrong, "202601011201");
+    let log = temp.path().join("args.log");
+    let fake = write_fake_agent_airlift(&temp.path().join("bin"), &log);
+    let output = Command::new("bash")
+        .arg(repo.join("plugins/claude/scripts/migrate.sh"))
+        .env("HOME", &home)
+        .env("AGENT_AIRLIFT_BIN", fake)
+        .env("AIRLIFT_ARGS_LOG", &log)
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let args = fs::read_to_string(log).unwrap();
+    assert!(args.contains(correct.to_str().unwrap()), "{args}");
+    assert!(!args.contains(wrong.to_str().unwrap()), "{args}");
+}
+
+#[test]
+fn claude_migrate_rejects_unverified_or_conflicting_project_metadata() {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let project = temp.path().join("acme.app");
+    let other = temp.path().join("acme_app");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&other).unwrap();
+    let cwd = project.canonicalize().unwrap();
+    let bucket_key: String = cwd
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let bucket = home.join(".claude/projects").join(bucket_key);
+    fs::create_dir_all(&bucket).unwrap();
+    let log = temp.path().join("args.log");
+    let fake = write_fake_agent_airlift(&temp.path().join("bin"), &log);
+    let wrong_row = serde_json::json!({"type":"user", "cwd":other.canonicalize().unwrap()});
+    let right_row = serde_json::json!({"type":"assistant", "cwd":cwd});
+    for content in [
+        "{\"type\":\"user\"}".to_string(),
+        "{\"type\":\"user\",\"cwd\":\".\"}".to_string(),
+        "not json".to_string(),
+        wrong_row.to_string(),
+        format!("{wrong_row}\n{right_row}"),
+        format!("{right_row}\n{wrong_row}"),
+    ] {
+        fs::write(bucket.join("session.jsonl"), &content).unwrap();
+        let output = Command::new("bash")
+            .arg(repo.join("plugins/claude/scripts/migrate.sh"))
+            .env("HOME", &home)
+            .env("AGENT_AIRLIFT_BIN", &fake)
+            .env("AIRLIFT_ARGS_LOG", &log)
+            .env_remove("AIRLIFT_ALLOW_FIXTURE_FALLBACK")
+            .current_dir(&project)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "must reject {content}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read_to_string(&log).unwrap(), "");
+    }
 }
