@@ -156,3 +156,134 @@ fn codex_agent_messages_and_web_queries_remain_readable() {
     assert_eq!(turns[1].role.as_deref(), Some("user"));
     assert!(turns[2].content.as_deref().unwrap().contains("Rust docs"));
 }
+
+fn active_text(turns: &[SessionTurn]) -> Vec<&str> {
+    turns
+        .iter()
+        .filter(|t| {
+            t.annotations["excluded_reason"].is_null()
+                && matches!(t.role.as_deref(), Some("user" | "assistant" | "summary"))
+        })
+        .filter_map(|t| t.content.as_deref())
+        .collect()
+}
+
+fn control(kind: &str, n: u64) -> Value {
+    json!({"type":"event_msg", "payload":{"type":kind, "num_turns":n}})
+}
+
+#[test]
+fn codex_checkpoint_replaces_active_history_without_erasing_evidence() {
+    let (turns, diag) = import_records(vec![
+        json!({"type":"session_meta", "payload":{"history_mode":"paginated"}}),
+        json!({"type":"turn_context", "payload":{"model":"source-model"}}),
+        message("user", "obsolete objective"),
+        message("assistant", "obsolete response"),
+        json!({"type":"compacted", "payload":{"window_number":1, "replacement_history":[
+            {"type":"message", "role":"user", "content":[{"type":"input_text", "text":"retained objective"}]},
+            {"item":{"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":"retained state"}]}, "metadata":{"user_input_order":1}}
+        ]}}),
+        message("user", "continue from saved state"),
+    ]);
+    assert_eq!(
+        active_text(&turns),
+        vec![
+            "retained objective",
+            "retained state",
+            "continue from saved state"
+        ]
+    );
+    assert!(turns
+        .iter()
+        .any(|t| t.content.as_deref() == Some("obsolete response")));
+    let projected = turns
+        .iter()
+        .find(|t| t.content.as_deref() == Some("retained state"))
+        .unwrap();
+    assert_eq!(projected.annotations["replacement_index"], 1);
+    assert_eq!(projected.annotations["source_model"], "source-model");
+    assert_eq!(diag.turns_imported, turns.len());
+    assert!(diag.accounting_balanced);
+}
+
+#[test]
+fn codex_rollback_does_not_count_context_wrappers_as_user_turns() {
+    let (turns, diag) = import_records(vec![
+        message("user", "keep this"),
+        message("assistant", "kept answer"),
+        message("user", "undo this"),
+        message("assistant", "undone answer"),
+        message(
+            "user",
+            "<environment_context>new state</environment_context>",
+        ),
+        control("thread_rolled_back", 1),
+    ]);
+    assert_eq!(active_text(&turns), vec!["keep this", "kept answer"]);
+    assert!(turns
+        .iter()
+        .any(|t| t.content.as_deref() == Some("undone answer")));
+    assert!(diag.accounting_balanced);
+}
+
+#[test]
+fn codex_rollback_skips_a_checkpoint_in_an_undone_turn() {
+    let (turns, _) = import_records(vec![
+        control("task_started", 0),
+        message("user", "first request"),
+        event("user", "first request"),
+        message("assistant", "first answer"),
+        control("task_started", 0),
+        message("user", "second request"),
+        event("user", "second request"),
+        json!({"type":"compacted", "payload":{"replacement_history":[
+            {"type":"message", "role":"user", "content":[{"type":"input_text", "text":"undone checkpoint"}]}
+        ]}}),
+        control("thread_rolled_back", 1),
+        message("user", "replacement request"),
+    ]);
+    assert_eq!(
+        active_text(&turns),
+        vec!["first request", "first answer", "replacement request"]
+    );
+}
+
+#[test]
+fn codex_rollback_removes_early_outputs_at_the_same_acceptance_order() {
+    let first = message("user", "first");
+    let mut early = message("assistant", "early output for undone input");
+    early["metadata"] = json!({"user_input_order":2});
+    let mut undone = message("user", "second");
+    undone["metadata"] = json!({"user_input_order":2});
+    let (turns, _) = import_records(vec![first, early, undone, control("thread_rolled_back", 1)]);
+    assert_eq!(active_text(&turns), vec!["first"]);
+}
+
+#[test]
+fn codex_plaintext_compaction_keeps_summary_and_reports_projection() {
+    let (turns, diag) = import_records(vec![
+        message("user", "old request"),
+        message("assistant", "old answer"),
+        json!({"type":"compacted", "payload":{"message":"Saved summary: tests still need running"}}),
+        message("user", "continue"),
+    ]);
+    assert_eq!(
+        active_text(&turns),
+        vec!["Saved summary: tests still need running", "continue"]
+    );
+    assert!(diag
+        .warnings
+        .iter()
+        .any(|w| w.contains("legacy compaction")));
+    assert!(diag.accounting_balanced);
+}
+
+#[test]
+fn codex_malformed_rollback_warns_without_removing_history() {
+    let (turns, diag) = import_records(vec![
+        message("user", "keep me"),
+        json!({"type":"event_msg", "payload":{"type":"thread_rolled_back", "num_turns":-1}}),
+    ]);
+    assert_eq!(active_text(&turns), vec!["keep me"]);
+    assert!(diag.warnings.iter().any(|w| w.contains("invalid rollback")));
+}

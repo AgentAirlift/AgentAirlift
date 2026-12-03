@@ -5,6 +5,9 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
+#[path = "codex_history.rs"]
+mod codex_history;
+
 #[cfg(test)]
 #[path = "codex_import_tests.rs"]
 mod codex_import_tests;
@@ -71,6 +74,8 @@ pub fn import_session(path: &Path) -> anyhow::Result<(Vec<SessionTurn>, ImportDi
     // per-format tallies for confidence scoring
     let (mut claude, mut codex, mut flat, mut unknown) = (0usize, 0usize, 0usize, 0usize);
     let mut previous_was_compact_boundary = false;
+    let mut source_model = None;
+    let mut history_mode = String::from("legacy");
 
     for (i, line) in reader.lines().enumerate() {
         let line_num = i + 1;
@@ -90,9 +95,30 @@ pub fn import_session(path: &Path) -> anyhow::Result<(Vec<SessionTurn>, ImportDi
             }
         };
 
+        if raw["type"] == "session_meta" {
+            if let Some(mode) = raw["payload"]["history_mode"].as_str() {
+                history_mode = mode.to_string();
+                if !matches!(mode, "legacy" | "paginated") {
+                    diag.warnings.push(format!("Line {line_num}: unknown Codex history_mode '{mode}'; conservatively using legacy checkpoint rules."));
+                }
+            }
+        }
+        if raw["type"] == "turn_context" {
+            if let Some(model) = raw["payload"]["model"].as_str() {
+                source_model = Some(model.to_string());
+            }
+        }
         match classify_and_extract(raw, line_num, raw_hash(&line)) {
             LineOutcome::Turn(mut turn, kind, preserved_unknown, warning) => {
                 tally(kind, &mut claude, &mut codex, &mut flat, &mut unknown);
+                if kind == FormatKind::Codex {
+                    if let Some(model) = &source_model {
+                        if !turn.annotations.is_object() {
+                            turn.annotations = json!({});
+                        }
+                        turn.annotations["source_model"] = json!(model);
+                    }
+                }
                 let is_compact_boundary = is_compact_boundary_turn(&turn);
                 if previous_was_compact_boundary && is_compact_continuation_summary(&turn) {
                     turn.record_type = "compact_summary".to_string();
@@ -130,6 +156,10 @@ pub fn import_session(path: &Path) -> anyhow::Result<(Vec<SessionTurn>, ImportDi
                 }
             }
         }
+    }
+
+    if codex > 0 {
+        codex_history::reconstruct(&mut turns, &mut diag, &history_mode);
     }
 
     // Detect dominant format + confidence
