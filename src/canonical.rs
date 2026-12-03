@@ -81,12 +81,14 @@ pub fn normalize_turns(
             );
         }
 
-        if turn.annotations.is_object() {
-            // Source-owned fields remain intact even if they use our annotation key.
-            if let Some(original) = metadata.get("airlift").cloned() {
-                metadata["source_airlift"] = original;
-            }
-            metadata["airlift"] = turn.annotations;
+        let mut annotations = turn.annotations.as_object().cloned().unwrap_or_default();
+        // The annotation namespace is owned by this importer on every row.
+        // Preserve colliding source data inside it instead of trusting its flags.
+        if let Some(original) = metadata.as_object_mut().and_then(|m| m.remove("airlift")) {
+            annotations.insert("source_value".into(), original);
+        }
+        if !annotations.is_empty() {
+            metadata["airlift"] = Value::Object(annotations);
         }
 
         let content_blocks = if turn.content_blocks.is_empty() {

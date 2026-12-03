@@ -19,43 +19,30 @@ pub(super) fn reconstruct(
         }
         let index = turns.len();
         turns.push(turn);
-        if checkpoint == Some(position) {
-            let replacement = turns[index].raw["payload"]["replacement_history"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            for (replacement_index, entry) in replacement.into_iter().enumerate() {
-                let (payload, metadata) = if entry.get("item").is_some() {
-                    (
-                        entry["item"].clone(),
-                        entry.get("metadata").cloned().unwrap_or(Value::Null),
-                    )
-                } else {
-                    (entry, Value::Null)
-                };
-                project_item(
-                    turns,
-                    &mut active,
-                    index,
-                    payload,
-                    metadata,
-                    replacement_index,
-                    diag,
-                );
-            }
-            continue;
-        }
         if turns[index].record_type == "compacted" {
-            let payload = &turns[index].raw["payload"];
-            if payload["replacement_history"].is_null() {
-                if let Some(summary) = payload["message"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
+            if checkpoint == Some(position) {
+                if let Some(replacement) = valid_replacement(&turns[index].raw["payload"]).cloned()
                 {
-                    for old in active.drain(..) {
-                        exclude(&mut turns[old], "replaced_by_legacy_compaction");
+                    for (replacement_index, entry) in replacement.into_iter().enumerate() {
+                        let (payload, metadata) = if entry.get("item").is_some() {
+                            (
+                                entry["item"].clone(),
+                                entry.get("metadata").cloned().unwrap_or(Value::Null),
+                            )
+                        } else {
+                            (entry, Value::Null)
+                        };
+                        project_item(
+                            turns,
+                            &mut active,
+                            index,
+                            payload,
+                            metadata,
+                            replacement_index,
+                            diag,
+                        );
                     }
+                } else if let Some(summary) = legacy_summary(&turns[index]).map(str::to_string) {
                     project_item(
                         turns,
                         &mut active,
@@ -69,16 +56,16 @@ pub(super) fn reconstruct(
                         turns[*last].role = Some("summary".into());
                     }
                     diag.warnings.push(format!("Line {}: legacy compaction projected from its plaintext summary; prior history remains archived.", turns[index].source_line));
-                } else {
-                    diag.warnings.push(format!("Line {}: legacy compaction has no readable summary; retained history may exceed the source context window.", turns[index].source_line));
                 }
-            } else if !payload["replacement_history"].is_array() {
-                diag.warnings.push(format!("Line {}: invalid compaction replacement_history; source data retained without replacing active history.", turns[index].source_line));
+            } else if valid_replacement(&turns[index].raw["payload"]).is_none()
+                && legacy_summary(&turns[index]).is_none()
+            {
+                diag.warnings.push(format!("Line {}: invalid compaction checkpoint; source data retained without replacing active history.", turns[index].source_line));
             }
             continue;
         }
-        if turns[index].raw["payload"]["type"] == "thread_rolled_back" {
-            match turns[index].raw["payload"]["num_turns"].as_u64() {
+        if event_type(&turns[index]) == "thread_rolled_back" {
+            match rollback_count(&turns[index]) {
                 Some(n) => rollback(turns, &mut active, n),
                 None => diag.warnings.push(format!(
                     "Line {}: invalid rollback num_turns; history left intact.",
@@ -134,7 +121,7 @@ fn project_item(
 fn select_checkpoint(turns: &[SessionTurn], history_mode: &str) -> Option<usize> {
     let latest = turns.iter().rposition(|t| t.record_type == "compacted")?;
     let payload = &turns[latest].raw["payload"];
-    if payload["replacement_history"].is_array()
+    if valid_replacement(payload).is_some()
         && payload["window_number"].as_u64().is_some()
         && (history_mode == "paginated" || payload["resume_metadata"].is_object())
     {
@@ -148,13 +135,12 @@ fn select_checkpoint(turns: &[SessionTurn], history_mode: &str) -> Option<usize>
     for (i, turn) in turns.iter().enumerate().rev() {
         if turn.record_type == "compacted"
             && candidate.is_none()
-            && turn.raw["payload"]["replacement_history"].is_array()
+            && (valid_replacement(&turn.raw["payload"]).is_some() || legacy_summary(turn).is_some())
         {
             candidate = Some(i);
         }
         if event_type(turn) == "thread_rolled_back" {
-            pending =
-                pending.saturating_add(turn.raw["payload"]["num_turns"].as_u64().unwrap_or(0));
+            pending = pending.saturating_add(rollback_count(turn).unwrap_or(0));
         }
         let boundary = instruction_boundary(turn);
         has_user |= boundary;
@@ -176,6 +162,36 @@ fn select_checkpoint(turns: &[SessionTurn], history_mode: &str) -> Option<usize>
     } else {
         None
     }
+}
+
+fn valid_replacement(payload: &Value) -> Option<&Vec<Value>> {
+    payload["replacement_history"].as_array().filter(|items| {
+        items.iter().all(|entry| {
+            let item = entry.get("item").unwrap_or(entry);
+            let Some(kind) = item.get("type").and_then(Value::as_str) else {
+                return false;
+            };
+            !kind.is_empty()
+                && (kind != "message"
+                    || (item["role"].is_string()
+                        && (item["content"].is_array() || item["content"].is_string())))
+        })
+    })
+}
+
+fn legacy_summary(turn: &SessionTurn) -> Option<&str> {
+    turn.raw["payload"]["replacement_history"]
+        .is_null()
+        .then(|| turn.raw["payload"]["message"].as_str())
+        .flatten()
+        .filter(|s| !s.is_empty())
+}
+
+fn rollback_count(turn: &SessionTurn) -> Option<u64> {
+    (event_type(turn) == "thread_rolled_back")
+        .then(|| turn.raw["payload"]["num_turns"].as_u64())
+        .flatten()
+        .filter(|n| *n <= u32::MAX as u64)
 }
 
 fn event_type(turn: &SessionTurn) -> &str {
@@ -261,19 +277,27 @@ fn instruction_boundary(turn: &SessionTurn) -> bool {
             .content
             .as_deref()
             .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .is_some_and(|v| v.get("author").is_some() && v.get("recipient").is_some());
+            .is_some_and(|v| {
+                v["author"].is_string()
+                    && v["recipient"].is_string()
+                    && (v["content"].is_array() || v["content"].is_string())
+            });
     }
     turn.role.as_deref() == Some("user") && turn.tool_results.is_empty() && !contextual_user(turn)
         && !turn.content.as_deref().unwrap_or("").starts_with("Another language model started to solve this problem and produced a summary of its thinking process.")
 }
 
 fn contextual_user(turn: &SessionTurn) -> bool {
-    let texts: Vec<&str> = turn
-        .content_blocks
-        .iter()
-        .filter_map(|b| b.get("text").and_then(Value::as_str))
-        .collect();
-    texts.iter().any(|text| {
+    if turn.content_blocks.is_empty() {
+        return false;
+    }
+    turn.content_blocks.iter().all(|block| {
+        let Some(text) = block.get("text").and_then(Value::as_str) else {
+            return false;
+        };
+        if text.trim().is_empty() {
+            return true;
+        }
         let lower = text.trim().to_lowercase();
         [
             ("# agents.md instructions", "</instructions>"),

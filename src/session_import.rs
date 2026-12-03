@@ -404,6 +404,28 @@ fn extract_codex_event(raw: Value, line_num: usize, raw_sha256: String) -> LineO
     };
     let content_value = payload.get("message").or_else(|| payload.get("content"));
     let content = content_value.and_then(value_to_text).unwrap_or_default();
+    let mut content_blocks = content_value
+        .map(content_value_to_blocks)
+        .unwrap_or_default();
+    for key in ["images", "local_images"] {
+        if let Some(images) = payload.get(key).and_then(Value::as_array) {
+            for image in images {
+                let url = image.as_str().or_else(|| {
+                    image
+                        .get("image_url")
+                        .or_else(|| image.get("url"))
+                        .and_then(Value::as_str)
+                });
+                let block = match url {
+                    Some(url) => json!({"type":"input_image", "image_url":url}),
+                    None => json!({"type":"raw_content", "value":image}),
+                };
+                if !content_blocks.contains(&block) {
+                    content_blocks.push(block);
+                }
+            }
+        }
+    }
     let turn = SessionTurn {
         id: payload
             .get("id")
@@ -418,9 +440,7 @@ fn extract_codex_event(raw: Value, line_num: usize, raw_sha256: String) -> LineO
         record_type: "event_msg".to_string(),
         source_line: line_num,
         raw_sha256,
-        content_blocks: content_value
-            .map(content_value_to_blocks)
-            .unwrap_or_default(),
+        content_blocks,
         tool_calls: Vec::new(),
         tool_results: Vec::new(),
         raw,
@@ -683,24 +703,28 @@ fn merge_codex_mirror(existing: &mut [SessionTurn], candidate: &mut SessionTurn)
     if !message(candidate) {
         return false;
     }
-    let Some(previous) = existing.iter_mut().rev().find(|turn| {
-        matches!(turn.role.as_deref(), Some("user" | "assistant" | "tool"))
-            || matches!(
+    // Batch emitters can write several events before their response items (or
+    // the reverse). Pair the oldest unmatched occurrence inside this boundary.
+    let start = existing
+        .iter()
+        .rposition(|turn| {
+            matches!(
                 turn.raw["payload"]["type"].as_str(),
                 Some("task_started" | "turn_started" | "thread_rolled_back")
-            )
-            || turn.record_type == "compacted"
+            ) || turn.record_type == "compacted"
+                || (matches!(turn.role.as_deref(), Some("user" | "assistant" | "tool"))
+                    && (!message(turn) || turn.role != candidate.role))
+        })
+        .map_or(0, |i| i + 1);
+    let Some(previous) = existing[start..].iter_mut().find(|turn| {
+        message(turn)
+            && turn.record_type != candidate.record_type
+            && turn.role == candidate.role
+            && turn.content == candidate.content
+            && turn.annotations["event_mirror"].is_null()
     }) else {
         return false;
     };
-    if !message(previous)
-        || previous.record_type == candidate.record_type
-        || previous.role != candidate.role
-        || previous.content != candidate.content
-        || !previous.annotations["event_mirror"].is_null()
-    {
-        return false;
-    }
     let event = if previous.record_type == "event_msg" {
         std::mem::replace(previous, std::mem::take(candidate))
     } else {

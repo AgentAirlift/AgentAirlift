@@ -287,3 +287,133 @@ fn codex_malformed_rollback_warns_without_removing_history() {
     assert_eq!(active_text(&turns), vec!["keep me"]);
     assert!(diag.warnings.iter().any(|w| w.contains("invalid rollback")));
 }
+
+#[test]
+fn codex_batched_mirrors_pair_each_occurrence_once() {
+    for response_first in [false, true] {
+        let mut events = vec![event("user", "A"), event("user", "B"), event("user", "A")];
+        let mut responses = vec![
+            message("user", "A"),
+            message("user", "B"),
+            message("user", "A"),
+        ];
+        let records = if response_first {
+            responses.append(&mut events);
+            responses
+        } else {
+            events.append(&mut responses);
+            events
+        };
+        let (turns, diag) = import_records(records);
+        assert_eq!(active_text(&turns), vec!["A", "B", "A"]);
+        assert_eq!(diag.intentionally_skipped_records, 3);
+    }
+}
+
+#[test]
+fn codex_event_images_survive_without_a_response_attachment() {
+    for mirrored in [false, true] {
+        let mut prompt = event("user", "inspect");
+        prompt["payload"]["images"] = json!(["data:image/png;base64,AAAA"]);
+        let mut records = vec![prompt];
+        if mirrored {
+            records.push(message("user", "inspect"));
+        }
+        let (turns, _) = import_records(records);
+        assert!(turns[0]
+            .content_blocks
+            .iter()
+            .any(|b| b["type"] == "input_image" && b["image_url"] == "data:image/png;base64,AAAA"));
+    }
+}
+
+#[test]
+fn codex_invalid_replacement_does_not_erase_active_history() {
+    for replacement in [
+        json!([null]),
+        json!([{"item":7}]),
+        json!([{"type":"message", "role":"user", "content":null}]),
+    ] {
+        let (turns, diag) = import_records(vec![
+            message("user", "keep"),
+            json!({"type":"compacted", "payload":{"window_number":2, "resume_metadata":{}, "replacement_history":replacement}}),
+        ]);
+        assert_eq!(active_text(&turns), vec!["keep"]);
+        assert!(diag
+            .warnings
+            .iter()
+            .any(|w| w.contains("invalid compaction")));
+    }
+}
+
+#[test]
+fn codex_only_valid_rollback_events_change_active_history() {
+    for invalid in [
+        item(json!({"type":"thread_rolled_back", "num_turns":1})),
+        control("thread_rolled_back", u32::MAX as u64 + 1),
+    ] {
+        let (turns, diag) = import_records(vec![message("user", "keep"), invalid]);
+        assert_eq!(active_text(&turns), vec!["keep"]);
+        assert!(!diag.warnings.is_empty());
+    }
+}
+
+#[test]
+fn codex_assistant_json_examples_are_not_agent_turn_boundaries() {
+    let (turns, _) = import_records(vec![
+        message("user", "keep"),
+        message("user", "undo"),
+        message(
+            "assistant",
+            r#"{"author":"Jane","recipient":"Jack","subject":"example"}"#,
+        ),
+        control("thread_rolled_back", 1),
+    ]);
+    assert_eq!(active_text(&turns), vec!["keep"]);
+}
+
+#[test]
+fn codex_mixed_context_and_request_is_a_user_turn() {
+    let mut mixed = message("user", "<environment_context>context</environment_context>");
+    mixed["payload"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"input_text", "text":"undo this request"}));
+    let (turns, _) = import_records(vec![
+        message("user", "keep"),
+        message("assistant", "kept"),
+        mixed,
+        control("thread_rolled_back", 1),
+    ]);
+    assert_eq!(active_text(&turns), vec!["keep", "kept"]);
+}
+
+#[test]
+fn codex_rollback_invalidates_plaintext_compaction_in_an_undone_turn() {
+    let (turns, _) = import_records(vec![
+        message("user", "keep"),
+        message("assistant", "kept"),
+        message("user", "undo"),
+        json!({"type":"compacted", "payload":{"message":"summary includes undone work"}}),
+        control("thread_rolled_back", 1),
+    ]);
+    assert_eq!(active_text(&turns), vec!["keep", "kept"]);
+}
+
+#[test]
+fn source_annotations_cannot_hide_active_canonical_messages() {
+    let mut source = message("user", "keep");
+    source["airlift"] = json!({"excluded_reason":"source-owned extension"});
+    source["source_airlift"] = json!({"other":"source data"});
+    let (turns, _) = import_records(vec![source]);
+    let (canonical, _, _) = crate::canonical::normalize_turns(turns, "codex");
+    assert!(canonical[0].metadata["airlift"]["excluded_reason"].is_null());
+    assert_eq!(
+        canonical[0].metadata["source_airlift"]["other"],
+        "source data"
+    );
+    assert!(canonical[0]
+        .metadata
+        .to_string()
+        .contains("source-owned extension"));
+}
