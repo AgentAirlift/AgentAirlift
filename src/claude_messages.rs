@@ -129,7 +129,7 @@ pub(super) fn source_model(turn: &CanonicalTurn) -> &str {
 }
 
 pub(super) fn fallback_content(turn: &CanonicalTurn) -> Option<Value> {
-    if turn.content.is_empty() {
+    if turn.content.trim().is_empty() {
         return None;
     }
     if turn.role == "summary" {
@@ -249,18 +249,27 @@ pub(super) fn text_block(text: impl Into<String>) -> Value {
 
 const IMAGE_OMITTED: &str = "[Agent Airlift] Source image omitted. The native history supports valid inline JPEG, PNG, GIF, and WebP images in user messages and tool output.";
 
-pub(super) fn content_block(block: &Value, allow_image: bool) -> Option<Value> {
+#[derive(Clone, Copy)]
+pub(super) enum Images {
+    Omit,
+    Claude,
+    Codex,
+}
+
+pub(super) fn content_block(block: &Value, images: Images) -> Option<Value> {
+    let block = if block["type"] == "raw_content" {
+        block.get("value").unwrap_or(block)
+    } else {
+        block
+    };
     if let Some(text) = block.as_str() {
-        return (!text.is_empty()).then(|| text_block(text));
+        return (!text.trim().is_empty()).then(|| text_block(text));
     }
     let kind = block["type"].as_str().unwrap_or("untyped");
     match kind {
-        "image" | "input_image" | "output_image" => Some(
-            allow_image
-                .then(|| inline_image(block))
-                .flatten()
-                .unwrap_or_else(|| text_block(IMAGE_OMITTED)),
-        ),
+        "image" | "input_image" | "output_image" => {
+            Some(inline_image(block, images).unwrap_or_else(|| text_block(IMAGE_OMITTED)))
+        }
         "thinking"
         | "redacted_thinking"
         | "reasoning"
@@ -268,7 +277,10 @@ pub(super) fn content_block(block: &Value, allow_image: bool) -> Option<Value> {
         | "redacted_reasoning" => Some(text_block(
             "[Agent Airlift] Source reasoning is preserved in the canonical export.",
         )),
-        "text" | "input_text" | "output_text" => string_field(block, &["text"]).map(text_block),
+        "text" | "input_text" | "output_text" => block["text"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .map(text_block),
         _ => {
             let text = string_field(block, &["text", "refusal", "content", "message", "output"]);
             Some(text_block(match text {
@@ -281,7 +293,10 @@ pub(super) fn content_block(block: &Value, allow_image: bool) -> Option<Value> {
     }
 }
 
-fn inline_image(block: &Value) -> Option<Value> {
+fn inline_image(block: &Value, images: Images) -> Option<Value> {
+    if matches!(images, Images::Omit) {
+        return None;
+    }
     let (media_type, data) = match block["type"].as_str()? {
         "image" if block["source"]["type"] == "base64" => (
             block["source"]["media_type"].as_str()?,
@@ -293,7 +308,25 @@ fn inline_image(block: &Value) -> Option<Value> {
             .split_once(";base64,")?,
         _ => return None,
     };
-    valid_image_data(media_type, data).then(|| {
+    if !matches!(
+        media_type,
+        "image/jpeg" | "image/png" | "image/gif" | "image/webp"
+    ) {
+        return None;
+    }
+    // The Claude Platform vision limits for one base64 image.
+    const CLAUDE_MAX_ENCODED_BYTES: usize = 10_000_000;
+    const CLAUDE_MAX_DIMENSION: u32 = 8_000;
+    if matches!(images, Images::Claude) && data.len() > CLAUDE_MAX_ENCODED_BYTES {
+        return None;
+    }
+    let bytes = decode_image_data(data)?;
+    let (width, height) = image_dimensions(media_type, &bytes)?;
+    (width > 0
+        && height > 0
+        && (!matches!(images, Images::Claude)
+            || width.max(height) <= CLAUDE_MAX_DIMENSION))
+        .then(|| {
         json!({"type":"image", "source":{"type":"base64", "media_type":media_type, "data":data}})
     })
 }
@@ -309,43 +342,111 @@ fn base64_digit(byte: u8) -> Option<u8> {
     }
 }
 
-fn valid_image_data(media_type: &str, data: &str) -> bool {
-    // Check standard base64, including the final unused bits. Decode only the
-    // bytes needed to verify the declared format's signature.
+fn decode_image_data(data: &str) -> Option<Vec<u8>> {
+    // Validate standard base64, including its final unused bits.
     let unpadded = data.trim_end_matches('=');
     let padding = data.len() - unpadded.len();
     if data.len() % 4 != 0 || padding > 2 {
-        return false;
+        return None;
     }
-    let mut header = [0; 12];
+    let mut bytes = Vec::with_capacity(data.len() / 4 * 3 - padding);
     let mut bits = 0;
-    let mut byte = 0u16;
-    let mut decoded = 0;
+    let mut word = 0u16;
     for digit in unpadded.bytes() {
-        let Some(digit) = base64_digit(digit) else {
-            return false;
-        };
-        byte = (byte << 6) | u16::from(digit);
+        word = (word << 6) | u16::from(base64_digit(digit)?);
         bits += 6;
         if bits >= 8 {
             bits -= 8;
-            if decoded < header.len() {
-                header[decoded] = (byte >> bits) as u8;
-            }
-            decoded += 1;
-            byte &= (1 << bits) - 1;
+            bytes.push((word >> bits) as u8);
+            word &= (1 << bits) - 1;
         }
     }
-    if byte != 0 {
-        return false;
-    }
-    let header = &header[..decoded.min(header.len())];
+    (word == 0).then_some(bytes)
+}
+
+fn image_dimensions(media_type: &str, bytes: &[u8]) -> Option<(u32, u32)> {
     match media_type {
-        "image/png" => header.starts_with(b"\x89PNG\r\n\x1a\n"),
-        "image/jpeg" => header.starts_with(b"\xff\xd8\xff"),
-        "image/gif" => header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a"),
-        "image/webp" => header.len() == 12 && &header[..4] == b"RIFF" && &header[8..] == b"WEBP",
-        _ => false,
+        "image/png"
+            if bytes.len() >= 33 && bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR") =>
+        {
+            Some((
+                u32::from_be_bytes(bytes[16..20].try_into().ok()?),
+                u32::from_be_bytes(bytes[20..24].try_into().ok()?),
+            ))
+        }
+        "image/gif"
+            if bytes.len() >= 13
+                && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) =>
+        {
+            Some((
+                u16::from_le_bytes(bytes[6..8].try_into().ok()?).into(),
+                u16::from_le_bytes(bytes[8..10].try_into().ok()?).into(),
+            ))
+        }
+        "image/jpeg" => jpeg_dimensions(bytes),
+        "image/webp" => webp_dimensions(bytes),
+        _ => None,
+    }
+}
+
+fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut rest = bytes.strip_prefix(b"\xff\xd8")?;
+    loop {
+        rest = rest.strip_prefix(b"\xff")?;
+        while rest.first() == Some(&0xff) {
+            rest = &rest[1..];
+        }
+        let (&marker, segment) = rest.split_first()?;
+        // Frame dimensions are present before the first scan.
+        if matches!(marker, 0xda | 0xd9 | 0x00) {
+            return None;
+        }
+        if marker == 0x01 {
+            rest = segment;
+            continue;
+        }
+        let length = usize::from(u16::from_be_bytes(segment.get(..2)?.try_into().ok()?));
+        if length < 2 {
+            return None;
+        }
+        if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+            let frame = segment.get(..length)?;
+            let components = usize::from(*frame.get(7)?);
+            if components == 0 || length != 8 + 3 * components {
+                return None;
+            }
+            let height = u16::from_be_bytes(frame.get(3..5)?.try_into().ok()?);
+            let width = u16::from_be_bytes(frame.get(5..7)?.try_into().ok()?);
+            return Some((width.into(), height.into()));
+        }
+        rest = segment.get(length..)?;
+    }
+}
+
+fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !bytes.starts_with(b"RIFF") || bytes.get(8..12)? != b"WEBP" {
+        return None;
+    }
+    let riff_length = usize::try_from(u32::from_le_bytes(bytes[4..8].try_into().ok()?)).ok()?;
+    let picture = bytes.get(12..riff_length.checked_add(8)?)?;
+    let chunk = usize::try_from(u32::from_le_bytes(picture.get(4..8)?.try_into().ok()?)).ok()?;
+    let frame = picture.get(8..chunk.checked_add(8)?)?;
+    match picture.get(..4)? {
+        b"VP8 " if frame.get(3..6)? == b"\x9d\x01\x2a" => {
+            let width = u16::from_le_bytes(frame.get(6..8)?.try_into().ok()?) & 0x3fff;
+            let height = u16::from_le_bytes(frame.get(8..10)?.try_into().ok()?) & 0x3fff;
+            Some((width.into(), height.into()))
+        }
+        b"VP8L" if frame.first() == Some(&0x2f) => {
+            let dimensions = u32::from_le_bytes(frame.get(1..5)?.try_into().ok()?);
+            Some(((dimensions & 0x3fff) + 1, ((dimensions >> 14) & 0x3fff) + 1))
+        }
+        b"VP8X" => {
+            let width = u32::from_le_bytes([*frame.get(4)?, *frame.get(5)?, *frame.get(6)?, 0]);
+            let height = u32::from_le_bytes([*frame.get(7)?, *frame.get(8)?, *frame.get(9)?, 0]);
+            Some((width + 1, height + 1))
+        }
+        _ => None,
     }
 }
 
@@ -387,7 +488,7 @@ pub(super) fn missing_output() -> &'static str {
     "[Agent Airlift] Source tool output missing from the transcript."
 }
 
-pub(super) fn native_output_content(output: &Value) -> Value {
+pub(super) fn native_output_content(output: &Value, images: Images) -> Value {
     let body = output_content(output);
     match body {
         Value::Array(blocks)
@@ -397,7 +498,7 @@ pub(super) fn native_output_content(output: &Value) -> Value {
         {
             let blocks: Vec<_> = blocks
                 .iter()
-                .filter_map(|block| content_block(block, true))
+                .filter_map(|block| content_block(block, images))
                 .collect();
             if blocks.is_empty() {
                 json!("")
@@ -414,7 +515,7 @@ pub(super) fn native_output_content(output: &Value) -> Value {
 fn tool_result(call: &Call<'_>) -> Value {
     let (content, is_error) = match &call.output {
         Some(output) => (
-            native_output_content(output.original),
+            native_output_content(output.original, Images::Claude),
             output.original["is_error"].as_bool().unwrap_or(false),
         ),
         None => (json!(missing_output()), true),
@@ -440,7 +541,14 @@ pub(super) fn messages<'a>(transcript: &Transcript<'a>) -> Vec<ClaudeMessage<'a>
         let mut calls = Vec::new();
         for block in blocks {
             match block {
-                Block::Content(value) => content.extend(content_block(value, role == "user")),
+                Block::Content(value) => {
+                    let images = if role == "user" {
+                        Images::Claude
+                    } else {
+                        Images::Omit
+                    };
+                    content.extend(content_block(value, images));
+                }
                 Block::UnpairedOutput(value, kind) => content.push(unpaired_output(value, kind)),
                 Block::Call(index) => {
                     let call = &transcript.calls[*index];
@@ -576,7 +684,9 @@ pub(super) fn validate_records(
                     expected_results.push(id);
                 }
                 Some("text") => ensure!(
-                    block["text"].as_str().is_some_and(|text| !text.is_empty()),
+                    block["text"]
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty()),
                     "Empty Claude native text block"
                 ),
                 Some("image") if role == "user" => {}

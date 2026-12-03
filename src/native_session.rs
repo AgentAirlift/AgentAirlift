@@ -9,7 +9,7 @@ mod claude_messages;
 
 use crate::canonical::CanonicalTurn;
 use chrono::{DateTime, Utc};
-use claude_messages::{Block, Call, ClaudeMessage, Transcript};
+use claude_messages::{Block, Call, ClaudeMessage, Images, Transcript};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 const MIGRATION_TYPE: &str = "agent-airlift-migration";
-const WRITER_VERSION: u32 = 2;
+const WRITER_VERSION: u32 = 3;
 
 pub struct NativeWriteResult {
     pub path: PathBuf,
@@ -168,6 +168,11 @@ fn codex_lines(
         let source = turn.source;
         let timestamp = entry_ts(source, &iso);
         let assistant = source.role == "assistant";
+        let images = if assistant {
+            Images::Omit
+        } else {
+            Images::Codex
+        };
         let mut blocks: Vec<_> = claude_messages::fallback_content(source)
             .map(|block| codex_content(block, assistant))
             .into_iter()
@@ -176,7 +181,7 @@ fn codex_lines(
         for block in &turn.blocks {
             match block {
                 Block::Content(value) => blocks.extend(
-                    claude_messages::content_block(value, !assistant)
+                    claude_messages::content_block(value, images)
                         .map(|block| codex_content(block, assistant)),
                 ),
                 Block::UnpairedOutput(value, kind) => blocks.push(codex_content(
@@ -263,6 +268,13 @@ fn codex_call_type<'a>(call: &Call<'a>) -> &'a str {
         .unwrap_or("function_call")
 }
 
+fn search_execution<'a>(call: &Call<'a>) -> &'a str {
+    call.source.metadata["payload_unmapped"]["execution"]
+        .as_str()
+        .or_else(|| call.original["execution"].as_str())
+        .unwrap_or("client")
+}
+
 fn codex_call(call: &Call<'_>) -> Value {
     let source = &call.source.metadata["payload_unmapped"];
     let input = claude_messages::tool_input(call.original);
@@ -281,6 +293,7 @@ fn codex_call(call: &Call<'_>) -> Value {
             let mut item = source.as_object().cloned().unwrap_or_default();
             item.insert("type".into(), json!("tool_search_call"));
             item.insert("call_id".into(), json!(call.id));
+            item.insert("execution".into(), json!(search_execution(call)));
             item.entry("arguments").or_insert(input);
             Value::Object(item)
         }
@@ -313,20 +326,37 @@ fn codex_tool_output(call: &Call<'_>) -> Value {
             .unwrap_or_default();
         item.insert("type".into(), json!(result_type));
         item.insert("call_id".into(), json!(call.id));
-        item.entry("tools").or_insert_with(|| json!([]));
-        item.entry("status").or_insert_with(|| json!("completed"));
+        item.entry("execution")
+            .or_insert_with(|| json!(search_execution(call)));
+        item.entry("tools").or_insert_with(|| {
+            call.output
+                .as_ref()
+                .and_then(|output| {
+                    output.original["content"]
+                        .as_array()
+                        .or_else(|| output.original["tools"].as_array())
+                })
+                .map(|tools| json!(tools))
+                .unwrap_or_else(|| json!([]))
+        });
+        item.entry("status").or_insert_with(|| match call.output {
+            Some(_) => json!("completed"),
+            None => json!("incomplete"),
+        });
         return Value::Object(item);
     }
     let output = match &call.output {
-        Some(output) => match claude_messages::native_output_content(output.original) {
-            Value::Array(blocks) => Value::Array(
-                blocks
-                    .into_iter()
-                    .map(|block| codex_content(block, false))
-                    .collect(),
-            ),
-            other => other,
-        },
+        Some(output) => {
+            match claude_messages::native_output_content(output.original, Images::Codex) {
+                Value::Array(blocks) => Value::Array(
+                    blocks
+                        .into_iter()
+                        .map(|block| codex_content(block, false))
+                        .collect(),
+                ),
+                other => other,
+            }
+        }
         None => json!(claude_messages::missing_output()),
     };
     json!({"type":result_type, "call_id":call.id, "output":output})
@@ -1004,6 +1034,108 @@ mod tests {
             assert!(block["text"].as_str().unwrap().contains("image omitted"));
         }
         assert!(blocks[4]["text"].as_str().unwrap().contains("readable"));
+    }
+
+    #[test]
+    fn claude_native_omits_images_beyond_per_image_limits_or_missing_a_header() {
+        const WIDE_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAH0EAAAABCAQAAAAWqDuvAAAAC0lEQVR42mP8/x8AAwMCAO+jXioAAAAASUVORK5CYII=";
+        const PNG_SIGNATURE: &str = "iVBORw0KGgo=";
+        let dir = TempDir::new().unwrap();
+        let oversized = format!(
+            "{}{}",
+            IMAGE_DATA.trim_end_matches('='),
+            "A".repeat(10_000_001)
+        );
+        let history = [CanonicalTurn {
+            role: "user".into(),
+            content_blocks: json!([IMAGE_DATA, WIDE_PNG, PNG_SIGNATURE, &oversized]
+                .map(|data| json!({"type":"input_image", "image_url":format!("data:image/png;base64,{data}")}))),
+            ..Default::default()
+        }];
+        let result = install_native(
+            "claude-code",
+            &history,
+            dir.path(),
+            dir.path(),
+            dir.path(),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let native = read(&result.path);
+        let content = native[1]["message"]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(
+            content[1]["type"], "text",
+            "8001px image exceeded Claude's dimension limit"
+        );
+        assert_eq!(
+            content[2]["type"], "text",
+            "signature-only data was not an image"
+        );
+        assert_eq!(
+            content[3]["type"], "text",
+            "image exceeded Claude's encoded size limit"
+        );
+    }
+
+    #[test]
+    fn claude_native_retains_text_inside_raw_content_without_blank_blocks() {
+        let dir = TempDir::new().unwrap();
+        let history = [CanonicalTurn {
+            role: "user".into(),
+            content_blocks: json!([
+                {"type":"input_text","text":" \n\t "},
+                {"type":"raw_content","value":{"type":"text","text":"  Keep exact source spacing.\n"}}
+            ]),
+            ..Default::default()
+        }];
+        let result = install_native(
+            "claude-code",
+            &history,
+            dir.path(),
+            dir.path(),
+            dir.path(),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let records = read(&result.path);
+        assert_eq!(
+            records[1]["message"]["content"],
+            json!([
+                {"type":"text","text":"  Keep exact source spacing.\n"}
+            ])
+        );
+    }
+
+    #[test]
+    fn codex_native_preserves_search_output_shape_when_canonical_metadata_is_absent() {
+        let dir = TempDir::new().unwrap();
+        let mut history = turns();
+        history[1].content_blocks = json!([{"type":"tool_use","codex_type":"tool_search_call",
+            "id":"find","name":"tool_search","input":{"query":"search"}}]);
+        history.push(CanonicalTurn {
+            role: "tool".into(),
+            content_blocks: json!([{"type":"tool_result","tool_use_id":"find",
+                "content":[{"type":"function","name":"sample","description":"a tool"}]}]),
+            ..Default::default()
+        });
+        let result = install_native("codex", &history, dir.path(), dir.path(), dir.path(), true)
+            .unwrap()
+            .unwrap();
+        let rows = read(&result.path);
+        let call = rows
+            .iter()
+            .find(|row| row["payload"]["type"] == "tool_search_call")
+            .unwrap();
+        let output = rows
+            .iter()
+            .find(|row| row["payload"]["type"] == "tool_search_output")
+            .unwrap();
+        assert_eq!(call["payload"]["execution"], "client");
+        assert_eq!(output["payload"]["execution"], "client");
+        assert_eq!(output["payload"]["tools"][0]["name"], "sample");
     }
 
     #[test]
