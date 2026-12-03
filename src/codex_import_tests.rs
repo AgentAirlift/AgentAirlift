@@ -417,3 +417,55 @@ fn source_annotations_cannot_hide_active_canonical_messages() {
         .to_string()
         .contains("source-owned extension"));
 }
+
+#[test]
+fn codex_mixed_role_batches_match_inside_an_explicit_turn() {
+    let (turns, diag) = import_records(vec![
+        control("task_started", 0),
+        event("user", "hi"),
+        event("assistant", "hello"),
+        message("user", "hi"),
+        message("assistant", "hello"),
+    ]);
+    assert_eq!(active_text(&turns), vec!["hi", "hello"]);
+    assert_eq!(diag.intentionally_skipped_records, 2);
+}
+
+#[test]
+fn codex_malformed_checkpoint_blocks_do_not_replace_conversation() {
+    for content in [json!([null]), json!([{"type":"input_text"}])] {
+        let (turns, diag) = import_records(vec![
+            message("user", "keep"),
+            json!({"type":"compacted", "payload":{
+            "replacement_history":[{"type":"message", "role":"user", "content":content}]}}),
+        ]);
+        assert_eq!(active_text(&turns), vec!["keep"]);
+        assert!(diag
+            .warnings
+            .iter()
+            .any(|w| w.contains("invalid compaction")));
+    }
+}
+
+#[test]
+fn codex_encoded_agent_messages_require_the_full_protocol_shape() {
+    for body in [
+        r#"{"author":"/root","recipient":"/root/a","content":"a letter"}"#,
+        r#"{"author":"/root","recipient":"/root/a","content":"a letter","trigger_turn":"true"}"#,
+    ] {
+        let (turns, _) = import_records(vec![
+            message("user", "keep"),
+            message("user", "undo"),
+            message("assistant", body),
+            control("thread_rolled_back", 1),
+        ]);
+        assert_eq!(active_text(&turns), vec!["keep"]);
+    }
+    let actual = r#"{"author":"/root","recipient":"/root/a","content":"agent instruction","trigger_turn":false}"#;
+    let (turns, _) = import_records(vec![
+        message("user", "keep"),
+        message("assistant", actual),
+        control("thread_rolled_back", 1),
+    ]);
+    assert_eq!(active_text(&turns), vec!["keep"]);
+}

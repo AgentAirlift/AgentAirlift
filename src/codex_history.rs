@@ -174,9 +174,21 @@ fn valid_replacement(payload: &Value) -> Option<&Vec<Value>> {
             !kind.is_empty()
                 && (kind != "message"
                     || (item["role"].is_string()
-                        && (item["content"].is_array() || item["content"].is_string())))
+                        && (item["content"].is_string()
+                            || item["content"]
+                                .as_array()
+                                .is_some_and(|blocks| blocks.iter().all(valid_message_block)))))
         })
     })
+}
+
+fn valid_message_block(block: &Value) -> bool {
+    match block.get("type").and_then(Value::as_str) {
+        Some("text" | "input_text" | "output_text") => block["text"].is_string(),
+        Some("refusal") => block["refusal"].is_string() || block["text"].is_string(),
+        Some(kind) => !kind.is_empty(), // Unknown typed blocks remain archival evidence.
+        None => false,
+    }
 }
 
 fn legacy_summary(turn: &SessionTurn) -> Option<&str> {
@@ -273,6 +285,14 @@ fn instruction_boundary(turn: &SessionTurn) -> bool {
         return true;
     }
     if turn.role.as_deref() == Some("assistant") {
+        if turn.content_blocks.len() != 1
+            || !matches!(
+                turn.content_blocks[0]["type"].as_str(),
+                Some("input_text" | "output_text")
+            )
+        {
+            return false;
+        }
         return turn
             .content
             .as_deref()
@@ -280,7 +300,8 @@ fn instruction_boundary(turn: &SessionTurn) -> bool {
             .is_some_and(|v| {
                 v["author"].is_string()
                     && v["recipient"].is_string()
-                    && (v["content"].is_array() || v["content"].is_string())
+                    && v["content"].is_string()
+                    && v["trigger_turn"].is_boolean()
             });
     }
     turn.role.as_deref() == Some("user") && turn.tool_results.is_empty() && !contextual_user(turn)

@@ -703,19 +703,35 @@ fn merge_codex_mirror(existing: &mut [SessionTurn], candidate: &mut SessionTurn)
     if !message(candidate) {
         return false;
     }
-    // Batch emitters can write several events before their response items (or
-    // the reverse). Pair the oldest unmatched occurrence inside this boundary.
-    let start = existing
-        .iter()
-        .rposition(|turn| {
-            matches!(
-                turn.raw["payload"]["type"].as_str(),
-                Some("task_started" | "turn_started" | "thread_rolled_back")
-            ) || turn.record_type == "compacted"
-                || (matches!(turn.role.as_deref(), Some("user" | "assistant" | "tool"))
-                    && (!message(turn) || turn.role != candidate.role))
-        })
-        .map_or(0, |i| i + 1);
+    // Explicit turn boundaries let us match batches containing both roles.
+    // Without one, stop at a different conversational role to avoid pairing
+    // an old occurrence with a genuinely repeated request in legacy logs.
+    let control_start = existing.iter().rposition(|turn| {
+        turn.record_type == "compacted"
+            || (turn.raw["type"] == "event_msg"
+                && matches!(
+                    turn.raw["payload"]["type"].as_str(),
+                    Some("task_started" | "turn_started" | "thread_rolled_back")
+                ))
+    });
+    let explicit_turn = control_start.is_some_and(|i| {
+        matches!(
+            existing[i].raw["payload"]["type"].as_str(),
+            Some("task_started" | "turn_started")
+        )
+    });
+    let lower_bound = control_start.map_or(0, |i| i + 1);
+    let start = if explicit_turn {
+        lower_bound
+    } else {
+        existing[lower_bound..]
+            .iter()
+            .rposition(|turn| {
+                matches!(turn.role.as_deref(), Some("user" | "assistant" | "tool"))
+                    && (!message(turn) || turn.role != candidate.role)
+            })
+            .map_or(lower_bound, |i| lower_bound + i + 1)
+    };
     let Some(previous) = existing[start..].iter_mut().find(|turn| {
         message(turn)
             && turn.record_type != candidate.record_type
