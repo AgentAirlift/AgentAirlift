@@ -12,14 +12,14 @@ CACHE="${AIRLIFT_HEALTH_CACHE:-$ROOT/examples/provider-health/degraded.marginlab
 OUT="${AIRLIFT_OUT:-./airlift-out}"
 PROJECT_CWD="$(pwd -P)"
 
-# Claude Code stores sessions under ~/.claude/projects/<cwd with '/' -> '-'>/
-proj_dir="$HOME/.claude/projects/$(printf '%s' "$PROJECT_CWD" | sed 's#/#-#g')"
+# Claude Code replaces every non-ASCII-alphanumeric path character with '-'.
 session="$(
-  python3 - "$proj_dir" <<'PY'
+  python3 - "$HOME/.claude/projects" "$PROJECT_CWD" <<'PY'
+import re
 import sys
 from pathlib import Path
 
-root = Path(sys.argv[1])
+root = Path(sys.argv[1]) / re.sub(r"[^a-zA-Z0-9]", "-", sys.argv[2])
 candidates = []
 if root.exists():
     for path in root.glob("*.jsonl"):

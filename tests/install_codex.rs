@@ -256,7 +256,11 @@ fn claude_migrate_canonicalizes_cwd_before_selecting_session() {
     fs::create_dir_all(&project).expect("project");
     std::os::unix::fs::symlink(&project, &link).expect("project symlink");
     let canonical = project.canonicalize().expect("canonical project");
-    let project_key = canonical.to_string_lossy().replace('/', "-");
+    let project_key: String = canonical
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
     let session_dir = home.join(".claude/projects").join(project_key);
     fs::create_dir_all(&session_dir).expect("session dir");
     let session = session_dir.join("session.jsonl");
@@ -324,7 +328,11 @@ fn migrate_fixture_fallback_paths_are_repo_rooted() {
     );
     let codex_args = fs::read_to_string(&codex_log).expect("codex args");
     assert!(
-        codex_args.contains(repo.join("examples/sessions/codex-realistic.jsonl").to_str().unwrap()),
+        codex_args.contains(
+            repo.join("examples/sessions/codex-realistic.jsonl")
+                .to_str()
+                .unwrap()
+        ),
         "codex fixture path should be repo-rooted, args: {codex_args}"
     );
 
@@ -447,4 +455,44 @@ exit 0
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Installed Claude plugin: agent-airlift@agent-airlift-local"));
+}
+
+#[test]
+fn claude_migrate_finds_projects_with_punctuation_and_unicode() {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let project = temp.path().join("project_with.é space");
+    fs::create_dir(&project).unwrap();
+    let cwd = project
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let encoded: String = cwd
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let sessions = home.join(".claude/projects").join(encoded);
+    fs::create_dir_all(&sessions).unwrap();
+    let session = sessions.join("session.jsonl");
+    fs::write(&session, "{\"type\":\"user\"}\n").unwrap();
+    let log = temp.path().join("args.log");
+    let fake = write_fake_agent_airlift(&temp.path().join("bin"), &log);
+    let output = Command::new("bash")
+        .arg(repo.join("plugins/claude/scripts/migrate.sh"))
+        .env("HOME", &home)
+        .env("AGENT_AIRLIFT_BIN", fake)
+        .env("AIRLIFT_ARGS_LOG", &log)
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(fs::read_to_string(log)
+        .unwrap()
+        .contains(session.to_str().unwrap()));
 }
