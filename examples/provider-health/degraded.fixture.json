@@ -1,0 +1,13 @@
+{
+  "provider": "claude-code",
+  "status": "degraded",
+  "confidence": 0.74,
+  "reason": "Demo fixture: a simulated degraded Claude Code signal for trying Agent Airlift offline. Not a MarginLab measurement.",
+  "source": "fixture",
+  "source_url": null,
+  "observed_at": "2026-05-29T19:00:00Z",
+  "raw": {
+    "fixture": true,
+    "note": "Checked-in demo data. Not MarginLab data and not a cached MarginLab response."
+  }
+}

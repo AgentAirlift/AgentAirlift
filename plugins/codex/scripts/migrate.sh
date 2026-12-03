@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd -P)"
 BIN="${AGENT_AIRLIFT_BIN:-agent-airlift}"
 TARGET="${1:-claude-code}"
-CACHE="${AIRLIFT_HEALTH_CACHE:-$ROOT/examples/provider-health/degraded.marginlab.cached.codex.json}"
+CACHE="${AIRLIFT_HEALTH_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/agent-airlift/marginlab-status.json}"
 OUT="${AIRLIFT_OUT:-./airlift-out}"
 PROJECT_CWD="$(pwd -P)"
 
@@ -52,11 +52,19 @@ if [ -z "$session" ]; then
   fi
 fi
 
+# Provider health comes from MarginLab's status feed (through the same cache the
+# check uses). Set AIRLIFT_HEALTH_FILE to use a specific health file instead, such
+# as the demo fixture in examples/provider-health/.
+if [ -n "${AIRLIFT_HEALTH_FILE:-}" ]; then
+  health_args=(--provider-health file --provider-health-file "$AIRLIFT_HEALTH_FILE")
+else
+  health_args=(--provider-health marginlab --provider-health-cache-file "$CACHE")
+fi
+
 "$BIN" migrate \
   --session "$session" \
   --project . \
   --out "$OUT" \
   --source codex \
   --targets "$TARGET" \
-  --provider-health file \
-  --provider-health-file "$CACHE"
+  "${health_args[@]}"

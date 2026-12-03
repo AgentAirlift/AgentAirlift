@@ -259,9 +259,18 @@ fn health_summary(health: Option<&Value>, evaluated_provider: &str) -> String {
                 .or_else(|| h.get("message"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            // MarginLab's license asks for its credit next to the data, linked where possible.
+            let attribution = match (
+                h.get("attribution").and_then(|v| v.as_str()),
+                h.get("attribution_url").and_then(|v| v.as_str()),
+            ) {
+                (Some(text), Some(url)) => format!(" [{}]({})", text, url),
+                (Some(text), None) => format!(" {}", text),
+                _ => String::new(),
+            };
             format!(
-                "Provider health signal from `{}`: `{}` is **{}**. {}",
-                signal_source, provider, status, reason
+                "Provider health signal from `{}`: `{}` is **{}**. {}{}",
+                signal_source, provider, status, reason, attribution
             )
         }
     }
@@ -907,6 +916,32 @@ mod tests {
             !summary.contains("`marginlab` is"),
             "must not say marginlab is degraded"
         );
+    }
+
+    #[test]
+    fn test_health_summary_credits_marginlab_next_to_its_data() {
+        let health = json!({
+            "provider": "claude-code",
+            "source": "marginlab",
+            "status": "nominal",
+            "reason": "MarginLab reports Normal for Claude Code.",
+            "attribution": "Source: MarginLab (marginlab.ai)",
+            "attribution_url": "https://marginlab.ai"
+        });
+        let summary = health_summary(Some(&health), "claude-code");
+        assert!(
+            summary.contains("[Source: MarginLab (marginlab.ai)](https://marginlab.ai)"),
+            "summary: {summary}"
+        );
+
+        let fixture = json!({
+            "provider": "claude-code",
+            "source": "fixture",
+            "status": "degraded",
+            "reason": "Demo fixture."
+        });
+        let summary = health_summary(Some(&fixture), "claude-code");
+        assert!(!summary.contains("Source: MarginLab"), "summary: {summary}");
     }
 
     #[test]

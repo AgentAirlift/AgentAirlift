@@ -60,7 +60,7 @@ agent-airlift demo \
   --source claude-code \
   --targets codex,kiro,opencode \
   --provider-health file \
-  --provider-health-file examples/provider-health/degraded.marginlab.cached.json
+  --provider-health-file examples/provider-health/degraded.fixture.json
 ```
 
 Or, without installing first:
@@ -73,7 +73,7 @@ cargo run -- demo \
   --source claude-code \
   --targets codex,kiro,opencode \
   --provider-health file \
-  --provider-health-file examples/provider-health/degraded.marginlab.cached.json
+  --provider-health-file examples/provider-health/degraded.fixture.json
 ```
 
 Output is written under `airlift-out/`:
@@ -147,25 +147,49 @@ Realistic fixtures live in `examples/sessions/`.
 
 ## Provider Health
 
-Provider health is optional. It can come from a local file, live Marginlab fetch,
-or be disabled:
+Provider health is optional. It can come from MarginLab's public status feed, a
+local file, or be disabled:
 
 ```bash
 agent-airlift health \
   --source claude-code \
   --provider-health marginlab \
-  --provider-health-cache-file examples/provider-health/degraded.marginlab.cached.json
+  --provider-health-cache-file ~/.cache/agent-airlift/marginlab-status.json
 ```
+
+With `--provider-health marginlab`, Agent Airlift reads
+[MarginLab's status feed](https://marginlab.ai/status.json), which publishes a
+daily verdict for Claude Code and Codex from a fixed set of SWE-Bench Pro tasks:
+
+| MarginLab status | Agent Airlift status |
+|------------------|----------------------|
+| `normal` | `nominal` |
+| `drop_detected` | `degraded` |
+| `collecting_baseline` | `unknown` (drop detection paused) |
+
+- The cache file holds the last feed response. It is reused without a request
+  for an hour after each fetch, as the feed's terms ask, and used if a fetch fails.
+- With no reachable feed and no cache, the status is `unknown`. A verdict whose
+  latest MarginLab run is more than 3 days old is also reported as `unknown`.
+- Only caches Agent Airlift wrote are read as MarginLab data. Demo fixtures and
+  other health files are never used as a MarginLab fallback.
+- Health output carries `Source: MarginLab (marginlab.ai)`, which the feed's
+  [license](https://marginlab.ai/license/) asks users to show with the data. The
+  feed is free for open-source projects with that attribution.
 
 The health command persists `<out>/provider-health.json` and prints a
 machine-readable status line:
 
 ```text
-AIRLIFT_HEALTH status=degraded provider=claude-code confidence=0.74 source=cached-marginlab
+AIRLIFT_HEALTH status=nominal provider=claude-code confidence=0.75 source=marginlab
 ```
 
-Generated docs distinguish the signal source from the evaluated provider, for
-example: `Provider health signal from cached-marginlab: claude-code is degraded.`
+Generated docs distinguish the signal source from the evaluated provider and
+credit MarginLab, for example: `Provider health signal from marginlab:
+claude-code is nominal. ... Source: MarginLab (marginlab.ai)`.
+
+`examples/provider-health/degraded.fixture.json` is made-up demo data for trying
+the pipeline offline with `--provider-health file`. It is not MarginLab data.
 
 ## Resume Compatibility
 
@@ -228,8 +252,8 @@ session data and project context; it does not summarize with an LLM.
 
 ### Does it upload to Box, Apify, or another external service?
 
-No. Box upload and Apify scraping were removed. Live provider health can fetch
-Marginlab directly when requested, but migration artifacts stay local.
+No. Box upload and Apify scraping were removed. Live provider health reads
+MarginLab's public status feed when requested, but migration artifacts stay local.
 
 ### Is this native resume?
 
@@ -251,8 +275,9 @@ can inspect before continuing.
 
 ### What if provider health is unavailable?
 
-Use `--provider-health none` for explicit manual transfers, or provide a cache
-file. Health failures do not require any upload or external dependency.
+Agent Airlift uses the last cached MarginLab response. With no cache the status
+is `unknown`, never a stand-in verdict. Use `--provider-health none` for explicit
+manual transfers. Health failures do not require any upload or external dependency.
 
 ## Launch Prep
 

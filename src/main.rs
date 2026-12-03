@@ -121,16 +121,15 @@ fn run_migration(
     // 3. Load provider health
     println!("🏥 Loading provider health...");
     let (provider_health_data, health_warnings) = if provider_health == "marginlab" {
-        let tracker_url = provider_health::default_tracker_url(&config.source_provider)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "No default Marginlab tracker URL for provider '{}'",
-                    config.source_provider
-                )
-            })?;
+        provider_health::marginlab_tracker_id(&config.source_provider).ok_or_else(|| {
+            anyhow::anyhow!(
+                "MarginLab has no tracker for provider '{}'",
+                config.source_provider
+            )
+        })?;
         let cfg = provider_health::MarginlabConfig {
             provider: &config.source_provider,
-            tracker_url,
+            feed_url: provider_health::MARGINLAB_STATUS_URL,
         };
         let cache_path = provider_health_cache_file
             .as_deref()
@@ -139,7 +138,7 @@ fn run_migration(
             provider_health::load_provider_health_marginlab(&cfg, cache_path);
         if provider_health::should_write_raw_marginlab() {
             if let Some(ref raw) = raw_marginlab {
-                fs::write(config.output_dir.join("raw/marginlab-response.html"), raw)?;
+                fs::write(config.output_dir.join("raw/marginlab-status.json"), raw)?;
             }
         }
         (health, warnings)
@@ -288,12 +287,11 @@ fn run_health(
     provider_health_cache_file: Option<String>,
 ) -> anyhow::Result<()> {
     let (health, warnings) = if provider_health == "marginlab" {
-        let tracker_url = provider_health::default_tracker_url(&source).ok_or_else(|| {
-            anyhow::anyhow!("No default Marginlab tracker URL for provider '{}'", source)
-        })?;
+        provider_health::marginlab_tracker_id(&source)
+            .ok_or_else(|| anyhow::anyhow!("MarginLab has no tracker for provider '{}'", source))?;
         let cfg = provider_health::MarginlabConfig {
             provider: &source,
-            tracker_url,
+            feed_url: provider_health::MARGINLAB_STATUS_URL,
         };
         let cache_path = provider_health_cache_file
             .as_deref()
@@ -317,6 +315,9 @@ fn run_health(
         eprintln!("⚠️  {}", w);
     }
     println!("{}", serde_json::to_string_pretty(&health)?);
+    if let Some(attribution) = health["attribution"].as_str() {
+        println!("{}", attribution);
+    }
     println!(
         "AIRLIFT_HEALTH status={} provider={} confidence={} source={}",
         health["status"].as_str().unwrap_or("unknown"),
