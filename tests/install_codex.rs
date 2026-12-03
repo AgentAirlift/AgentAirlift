@@ -180,6 +180,7 @@ fn codex_migrate_selects_session_for_current_project() {
         .arg(repo.join("plugins/codex/scripts/migrate.sh"))
         .arg("claude-code")
         .env("HOME", &home)
+        .env("XDG_CACHE_HOME", temp.path().join("xdg-cache"))
         .env("AGENT_AIRLIFT_BIN", &fake)
         .env("AIRLIFT_ARGS_LOG", &log_path)
         .current_dir(&project)
@@ -201,13 +202,19 @@ fn codex_migrate_selects_session_for_current_project() {
         !log.contains(other_session.to_str().unwrap()),
         "args: {log}"
     );
+    let cache = temp
+        .path()
+        .join("xdg-cache/agent-airlift/marginlab-status.json");
     assert!(
-        log.contains(
-            repo.join("examples/provider-health/degraded.marginlab.cached.codex.json")
-                .to_str()
-                .unwrap()
-        ),
-        "default Codex cache path should be repo-rooted, args: {log}"
+        log.contains(&format!(
+            "--provider-health marginlab --provider-health-cache-file {}",
+            cache.display()
+        )),
+        "Codex migrate should read MarginLab's feed through the user cache, args: {log}"
+    );
+    assert!(
+        !log.contains("examples/provider-health"),
+        "Codex migrate must not default to a checked-in health fixture, args: {log}"
     );
 }
 
@@ -279,6 +286,7 @@ fn claude_migrate_canonicalizes_cwd_before_selecting_session() {
         .arg(&link)
         .arg(repo.join("plugins/claude/scripts/migrate.sh"))
         .env("HOME", &home)
+        .env("XDG_CACHE_HOME", temp.path().join("xdg-cache"))
         .env("AGENT_AIRLIFT_BIN", &fake)
         .env("AIRLIFT_ARGS_LOG", &log_path)
         .output()
@@ -292,14 +300,103 @@ fn claude_migrate_canonicalizes_cwd_before_selecting_session() {
     );
     let log = fs::read_to_string(&log_path).expect("args log");
     assert!(log.contains(session.to_str().unwrap()), "args: {log}");
+    let cache = temp
+        .path()
+        .join("xdg-cache/agent-airlift/marginlab-status.json");
     assert!(
-        log.contains(
-            repo.join("examples/provider-health/degraded.marginlab.cached.json")
-                .to_str()
-                .unwrap()
-        ),
-        "default Claude cache path should be repo-rooted, args: {log}"
+        log.contains(&format!(
+            "--provider-health marginlab --provider-health-cache-file {}",
+            cache.display()
+        )),
+        "Claude migrate should read MarginLab's feed through the user cache, args: {log}"
     );
+    assert!(
+        !log.contains("examples/provider-health"),
+        "Claude migrate must not default to a checked-in health fixture, args: {log}"
+    );
+}
+
+#[test]
+fn check_scripts_read_marginlab_through_the_user_cache() {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for (plugin, provider) in [("claude", "claude-code"), ("codex", "codex")] {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let home = temp.path().join("home");
+        let bin_dir = temp.path().join("bin");
+        let log_path = temp.path().join("args.log");
+        fs::create_dir_all(&home).expect("home");
+        let fake = write_fake_agent_airlift(&bin_dir, &log_path);
+
+        let output = Command::new("bash")
+            .arg(repo.join(format!("plugins/{plugin}/scripts/check.sh")))
+            .env("HOME", &home)
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("AIRLIFT_HEALTH_CACHE")
+            .env("AGENT_AIRLIFT_BIN", &fake)
+            .env("AIRLIFT_ARGS_LOG", &log_path)
+            .current_dir(temp.path())
+            .output()
+            .expect("run check");
+
+        assert!(
+            output.status.success(),
+            "{plugin} check failed\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let log = fs::read_to_string(&log_path).expect("args log");
+        let cache = home.join(".cache/agent-airlift/marginlab-status.json");
+        assert!(
+            log.contains(&format!(
+                "health --source {provider} --provider-health marginlab --provider-health-cache-file {}",
+                cache.display()
+            )),
+            "{plugin} check should read MarginLab's feed through the user cache, args: {log}"
+        );
+        assert!(
+            !log.contains("examples/provider-health"),
+            "{plugin} check must not fall back to a checked-in health fixture, args: {log}"
+        );
+    }
+}
+
+#[test]
+fn migrate_uses_an_explicit_health_file_when_given() {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let home = temp.path().join("home");
+    let project = temp.path().join("project");
+    let bin_dir = temp.path().join("bin");
+    let log_path = temp.path().join("args.log");
+    fs::create_dir_all(&project).expect("project");
+    let fake = write_fake_agent_airlift(&bin_dir, &log_path);
+    let fixture = repo.join("examples/provider-health/degraded.fixture.json");
+
+    let output = Command::new("bash")
+        .arg(repo.join("plugins/claude/scripts/migrate.sh"))
+        .arg("codex")
+        .env("HOME", &home)
+        .env("AGENT_AIRLIFT_BIN", &fake)
+        .env("AIRLIFT_ARGS_LOG", &log_path)
+        .env("AIRLIFT_ALLOW_FIXTURE_FALLBACK", "1")
+        .env("AIRLIFT_HEALTH_FILE", &fixture)
+        .current_dir(&project)
+        .output()
+        .expect("run claude migrate");
+
+    assert!(
+        output.status.success(),
+        "migrate failed\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let log = fs::read_to_string(&log_path).expect("args log");
+    assert!(
+        log.contains(&format!(
+            "--provider-health file --provider-health-file {}",
+            fixture.display()
+        )),
+        "args: {log}"
+    );
+    assert!(!log.contains("--provider-health marginlab"), "args: {log}");
 }
 
 #[test]

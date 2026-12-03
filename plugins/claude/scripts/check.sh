@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Agent Airlift — Claude Code health check.
-# Refreshes the provider-health signal for claude-code directly from Marginlab,
-# falling back to the checked-in degraded cache when no live signal is available.
+# Reads MarginLab's status feed for claude-code. The last response is cached and
+# reused for an hour; if MarginLab can't be reached the cached response is used,
+# and with no cache the status is unknown. Demo fixtures are never used here.
 set -euo pipefail
 
 BIN="${AGENT_AIRLIFT_BIN:-agent-airlift}"
-CACHE="${AIRLIFT_HEALTH_CACHE:-examples/provider-health/degraded.marginlab.cached.json}"
+CACHE="${AIRLIFT_HEALTH_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/agent-airlift/marginlab-status.json}"
 OUT="${AIRLIFT_OUT:-./airlift-out}"
 
 "$BIN" health \

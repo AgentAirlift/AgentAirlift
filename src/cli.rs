@@ -41,7 +41,7 @@ pub enum Commands {
         #[arg(long)]
         provider_health_file: Option<String>,
 
-        /// Fallback cache file if live provider-health fetch fails
+        /// MarginLab status cache: reused for an hour after a fetch, used if a fetch fails
         #[arg(long)]
         provider_health_cache_file: Option<String>,
 
@@ -72,7 +72,7 @@ pub enum Commands {
         #[arg(long)]
         provider_health_file: Option<String>,
 
-        /// Fallback cache file if live provider-health fetch fails
+        /// MarginLab status cache: reused for an hour after a fetch, used if a fetch fails
         #[arg(long)]
         provider_health_cache_file: Option<String>,
     },

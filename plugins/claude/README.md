@@ -16,7 +16,7 @@ that shell out to the `agent-airlift` binary.
   - put it on `PATH`, or
   - export `AGENT_AIRLIFT_BIN=/abs/path/to/target/release/agent-airlift`.
 - Run Claude Code from the Agent Airlift repo root for the demo (the scripts use
-  repo-relative paths for the cached signal and session fixtures).
+  repo-relative paths for the session fixtures).
 
 ## Install (dev)
 
@@ -46,13 +46,17 @@ Then restart Claude Code and use `/airlift-check` and `/airlift-migrate`.
 |-----|---------|---------|
 | `AGENT_AIRLIFT_BIN` | `agent-airlift` | Path to the CLI binary |
 | `AIRLIFT_OUT` | `./airlift-out` | Output directory |
-| `AIRLIFT_HEALTH_CACHE` | `examples/provider-health/degraded.marginlab.cached.json` | Cached signal used as fallback / migration signal |
+| `AIRLIFT_HEALTH_CACHE` | `${XDG_CACHE_HOME:-~/.cache}/agent-airlift/marginlab-status.json` | Cache of MarginLab's status feed, reused for an hour and used if MarginLab can't be reached |
+| `AIRLIFT_HEALTH_FILE` | unset | Health file for `/airlift-migrate` to use instead of MarginLab, such as `examples/provider-health/degraded.fixture.json` |
 
-## Demo note
+## Provider health
 
-The health check queries Marginlab directly and reports whatever the live
-tracker currently reports. If Marginlab cannot be reached, the script falls back
-to the checked-in cached degraded signal.
+The health check reads [MarginLab's status feed](https://marginlab.ai/status.json)
+and reports its current verdict for Claude Code, credited as "Source: MarginLab
+(marginlab.ai)". If MarginLab can't be reached, it uses the last cached
+response; with no cache, the status is `unknown`. `/airlift-migrate` uses the
+same feed and cache. The checked-in demo fixture is only used when you pass it
+with `AIRLIFT_HEALTH_FILE`.
 
 ## Session detection
 

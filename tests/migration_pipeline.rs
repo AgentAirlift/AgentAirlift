@@ -38,7 +38,7 @@ fn migration_pipeline_enforces_ci_gate_invariants() {
         .arg("--provider-health")
         .arg("file")
         .arg("--provider-health-file")
-        .arg(repo.join("examples/provider-health/degraded.marginlab.cached.json"))
+        .arg(repo.join("examples/provider-health/degraded.fixture.json"))
         .env("HOME", &home)
         .output()
         .expect("run migration");
