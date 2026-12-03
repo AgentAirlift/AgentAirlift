@@ -1,7 +1,10 @@
 use crate::canonical::CanonicalTurn;
 use anyhow::ensure;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use image::{ImageFormat, ImageReader, Limits};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Cursor;
 
 pub(super) struct Transcript<'a> {
     pub turns: Vec<Turn<'a>>,
@@ -24,7 +27,9 @@ pub(super) struct Call<'a> {
     pub source: &'a CanonicalTurn,
     pub original: &'a Value,
     pub id: String,
-    pub name: String,
+    pub claude_name: String,
+    pub codex_name: String,
+    pub namespace: Option<&'a str>,
     pub output: Option<Output<'a>>,
 }
 
@@ -48,14 +53,10 @@ pub(super) fn transcript(turns: &[CanonicalTurn]) -> Transcript<'_> {
     };
     let mut pending: HashMap<&str, VecDeque<usize>> = HashMap::new();
     let mut used_ids = HashSet::new();
-    let mut used_names = HashSet::new();
+    let mut used_claude_names = HashSet::new();
+    let mut used_codex_names = HashMap::<Option<&str>, HashSet<String>>::new();
     let mut tool_names = HashMap::new();
-    for source in turns.iter().filter(|turn| {
-        matches!(
-            turn.role.as_str(),
-            "user" | "assistant" | "tool" | "summary" | "developer"
-        ) && turn.metadata["airlift"].get("excluded_reason").is_none()
-    }) {
+    for source in turns.iter().filter(|turn| turn.is_active_replay()) {
         transcript.source_turn_count += 1;
         let mut blocks = Vec::new();
         for block in source_blocks(source) {
@@ -64,19 +65,36 @@ pub(super) fn transcript(turns: &[CanonicalTurn]) -> Transcript<'_> {
                 SourceBlock::Call(original) => {
                     let raw_id = string_field(original, &["call_id", "id"]);
                     let raw_name = string_field(original, &["name"]).unwrap_or("airlift_tool");
+                    let namespace = string_field(original, &["namespace"]).or_else(|| {
+                        string_field(&source.metadata["payload_unmapped"], &["namespace"])
+                    });
                     let index = transcript.calls.len();
                     if let Some(raw_id) = raw_id {
                         pending.entry(raw_id).or_default().push_back(index);
                     }
-                    let name = tool_names
-                        .entry(raw_name)
-                        .or_insert_with(|| unique_identifier(raw_name, &mut used_names))
+                    let (claude_name, codex_name) = tool_names
+                        .entry((namespace, raw_name))
+                        .or_insert_with(|| {
+                            let qualified =
+                                namespace.map(|namespace| format!("{namespace}__{raw_name}"));
+                            let claude_name = unique_identifier(
+                                qualified.as_deref().unwrap_or(raw_name),
+                                &mut used_claude_names,
+                            );
+                            let codex_name = unique_identifier(
+                                raw_name,
+                                used_codex_names.entry(namespace).or_default(),
+                            );
+                            (claude_name, codex_name)
+                        })
                         .clone();
                     transcript.calls.push(Call {
                         source,
                         original,
                         id: unique_identifier(raw_id.unwrap_or("toolu_airlift"), &mut used_ids),
-                        name,
+                        claude_name,
+                        codex_name,
+                        namespace,
                         output: None,
                     });
                     blocks.push(Block::Call(index));
@@ -308,146 +326,37 @@ fn inline_image(block: &Value, images: Images) -> Option<Value> {
             .split_once(";base64,")?,
         _ => return None,
     };
-    if !matches!(
-        media_type,
-        "image/jpeg" | "image/png" | "image/gif" | "image/webp"
-    ) {
+    let format = match media_type {
+        "image/jpeg" => ImageFormat::Jpeg,
+        "image/png" => ImageFormat::Png,
+        "image/gif" => ImageFormat::Gif,
+        "image/webp" => ImageFormat::WebP,
+        _ => return None,
+    };
+
+    // Use Claude's first-party per-image limits. Apply an explicit local
+    // resource budget to Codex inputs as well, before base64 decoding.
+    const MAX_IMAGE_ALLOC: u64 = 128 * 1024 * 1024;
+    let (max_encoded_bytes, max_dimension) = match images {
+        Images::Claude => (10_000_000, 8_000),
+        Images::Codex => (64_000_000, 16_384),
+        Images::Omit => return None,
+    };
+    if data.len() > max_encoded_bytes {
         return None;
     }
-    // The Claude Platform vision limits for one base64 image.
-    const CLAUDE_MAX_ENCODED_BYTES: usize = 10_000_000;
-    const CLAUDE_MAX_DIMENSION: u32 = 8_000;
-    if matches!(images, Images::Claude) && data.len() > CLAUDE_MAX_ENCODED_BYTES {
-        return None;
-    }
-    let bytes = decode_image_data(data)?;
-    let (width, height) = image_dimensions(media_type, &bytes)?;
-    (width > 0
-        && height > 0
-        && (!matches!(images, Images::Claude)
-            || width.max(height) <= CLAUDE_MAX_DIMENSION))
-        .then(|| {
-        json!({"type":"image", "source":{"type":"base64", "media_type":media_type, "data":data}})
-    })
-}
+    let bytes = STANDARD.decode(data).ok()?;
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(max_dimension);
+    limits.max_image_height = Some(max_dimension);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC);
+    reader.limits(limits);
 
-fn base64_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'a'..=b'z' => Some(byte - b'a' + 26),
-        b'0'..=b'9' => Some(byte - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
-fn decode_image_data(data: &str) -> Option<Vec<u8>> {
-    // Validate standard base64, including its final unused bits.
-    let unpadded = data.trim_end_matches('=');
-    let padding = data.len() - unpadded.len();
-    if data.len() % 4 != 0 || padding > 2 {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(data.len() / 4 * 3 - padding);
-    let mut bits = 0;
-    let mut word = 0u16;
-    for digit in unpadded.bytes() {
-        word = (word << 6) | u16::from(base64_digit(digit)?);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            bytes.push((word >> bits) as u8);
-            word &= (1 << bits) - 1;
-        }
-    }
-    (word == 0).then_some(bytes)
-}
-
-fn image_dimensions(media_type: &str, bytes: &[u8]) -> Option<(u32, u32)> {
-    match media_type {
-        "image/png"
-            if bytes.len() >= 33 && bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR") =>
-        {
-            Some((
-                u32::from_be_bytes(bytes[16..20].try_into().ok()?),
-                u32::from_be_bytes(bytes[20..24].try_into().ok()?),
-            ))
-        }
-        "image/gif"
-            if bytes.len() >= 13
-                && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) =>
-        {
-            Some((
-                u16::from_le_bytes(bytes[6..8].try_into().ok()?).into(),
-                u16::from_le_bytes(bytes[8..10].try_into().ok()?).into(),
-            ))
-        }
-        "image/jpeg" => jpeg_dimensions(bytes),
-        "image/webp" => webp_dimensions(bytes),
-        _ => None,
-    }
-}
-
-fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    let mut rest = bytes.strip_prefix(b"\xff\xd8")?;
-    loop {
-        rest = rest.strip_prefix(b"\xff")?;
-        while rest.first() == Some(&0xff) {
-            rest = &rest[1..];
-        }
-        let (&marker, segment) = rest.split_first()?;
-        // Frame dimensions are present before the first scan.
-        if matches!(marker, 0xda | 0xd9 | 0x00) {
-            return None;
-        }
-        if marker == 0x01 {
-            rest = segment;
-            continue;
-        }
-        let length = usize::from(u16::from_be_bytes(segment.get(..2)?.try_into().ok()?));
-        if length < 2 {
-            return None;
-        }
-        if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
-            let frame = segment.get(..length)?;
-            let components = usize::from(*frame.get(7)?);
-            if components == 0 || length != 8 + 3 * components {
-                return None;
-            }
-            let height = u16::from_be_bytes(frame.get(3..5)?.try_into().ok()?);
-            let width = u16::from_be_bytes(frame.get(5..7)?.try_into().ok()?);
-            return Some((width.into(), height.into()));
-        }
-        rest = segment.get(length..)?;
-    }
-}
-
-fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if !bytes.starts_with(b"RIFF") || bytes.get(8..12)? != b"WEBP" {
-        return None;
-    }
-    let riff_length = usize::try_from(u32::from_le_bytes(bytes[4..8].try_into().ok()?)).ok()?;
-    let picture = bytes.get(12..riff_length.checked_add(8)?)?;
-    let chunk = usize::try_from(u32::from_le_bytes(picture.get(4..8)?.try_into().ok()?)).ok()?;
-    let frame = picture.get(8..chunk.checked_add(8)?)?;
-    match picture.get(..4)? {
-        b"VP8 " if frame.get(3..6)? == b"\x9d\x01\x2a" => {
-            let width = u16::from_le_bytes(frame.get(6..8)?.try_into().ok()?) & 0x3fff;
-            let height = u16::from_le_bytes(frame.get(8..10)?.try_into().ok()?) & 0x3fff;
-            Some((width.into(), height.into()))
-        }
-        b"VP8L" if frame.first() == Some(&0x2f) => {
-            let dimensions = u32::from_le_bytes(frame.get(1..5)?.try_into().ok()?);
-            Some(((dimensions & 0x3fff) + 1, ((dimensions >> 14) & 0x3fff) + 1))
-        }
-        b"VP8X" => {
-            let width = u32::from_le_bytes([*frame.get(4)?, *frame.get(5)?, *frame.get(6)?, 0]);
-            let height = u32::from_le_bytes([*frame.get(7)?, *frame.get(8)?, *frame.get(9)?, 0]);
-            Some((width + 1, height + 1))
-        }
-        _ => None,
-    }
+    // Decode a frame to validate the actual pixel data. Keep the original
+    // bytes for replay and avoid changing the source image's encoding.
+    reader.decode().ok()?;
+    Some(json!({"type":"image", "source":{"type":"base64", "media_type":media_type, "data":data}}))
 }
 
 pub(super) fn tool_input(original: &Value) -> Value {
@@ -470,6 +379,7 @@ fn output_content(output: &Value) -> &Value {
     output
         .get("content")
         .or_else(|| output.get("output"))
+        .or_else(|| output.get("tools"))
         .or_else(|| output.get("text"))
         .unwrap_or(&Value::Null)
 }
@@ -515,7 +425,17 @@ pub(super) fn native_output_content(output: &Value, images: Images) -> Value {
 fn tool_result(call: &Call<'_>) -> Value {
     let (content, is_error) = match &call.output {
         Some(output) => (
-            native_output_content(output.original, Images::Claude),
+            if ["codex_type", "type"].into_iter().any(|key| {
+                call.original[key] == "tool_search_call"
+                    || output.original[key] == "tool_search_output"
+            }) {
+                match output_content(output.original) {
+                    text @ Value::String(_) => text.clone(),
+                    descriptors => json!(descriptors.to_string()),
+                }
+            } else {
+                native_output_content(output.original, Images::Claude)
+            },
             output.original["is_error"].as_bool().unwrap_or(false),
         ),
         None => (json!(missing_output()), true),
@@ -592,7 +512,7 @@ pub(super) fn messages<'a>(transcript: &Transcript<'a>) -> Vec<ClaudeMessage<'a>
 }
 
 fn claude_call(call: &Call<'_>) -> Value {
-    json!({"type":"tool_use", "id":call.id, "name":call.name, "input":tool_input(call.original)})
+    json!({"type":"tool_use", "id":call.id, "name":call.claude_name, "input":tool_input(call.original)})
 }
 
 fn push_message<'a>(

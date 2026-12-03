@@ -26,6 +26,16 @@ pub struct CanonicalTurn {
     pub metadata: Value,
 }
 
+impl CanonicalTurn {
+    /// Surviving conversational context, excluding archived control and unknown records.
+    pub fn is_active_replay(&self) -> bool {
+        matches!(
+            self.role.as_str(),
+            "user" | "assistant" | "tool" | "summary" | "developer"
+        ) && self.metadata["airlift"]["excluded_reason"].is_null()
+    }
+}
+
 /// Top-level keys that are mapped into canonical fields (not copied to metadata).
 const MAPPED_TOP_KEYS: &[&str] = &[
     "id",

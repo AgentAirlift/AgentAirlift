@@ -18,10 +18,11 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 const MIGRATION_TYPE: &str = "agent-airlift-migration";
-const WRITER_VERSION: u32 = 3;
+const WRITER_VERSION: u32 = 4;
 
 pub struct NativeWriteResult {
     pub path: PathBuf,
+    pub export_path: PathBuf,
     pub session_id: String,
     pub resume_cmd: String,
     pub cd_hint: Option<String>,
@@ -121,7 +122,7 @@ fn install_codex(
     let export_copy = exports_dir.join("native/codex").join(&filename);
     write_lines(&export_copy, &lines)?;
 
-    let mut written = export_copy;
+    let mut written = export_copy.clone();
     if !skip_install {
         let base = home.join(".codex/sessions");
         written = match find_existing(&base, true, migration) {
@@ -143,6 +144,7 @@ fn install_codex(
         resume_cmd: format!("codex resume {}", sid),
         session_id: sid,
         path: written,
+        export_path: export_copy,
         cd_hint: None,
     })
 }
@@ -278,7 +280,7 @@ fn search_execution<'a>(call: &Call<'a>) -> &'a str {
 fn codex_call(call: &Call<'_>) -> Value {
     let source = &call.source.metadata["payload_unmapped"];
     let input = claude_messages::tool_input(call.original);
-    match codex_call_type(call) {
+    let mut payload = match codex_call_type(call) {
         "custom_tool_call" => {
             let input = source["input"]
                 .as_str()
@@ -287,7 +289,7 @@ fn codex_call(call: &Call<'_>) -> Value {
                 .or_else(|| input["source_input"].as_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| input.to_string());
-            json!({"type":"custom_tool_call", "call_id":call.id, "name":call.name, "input":input})
+            json!({"type":"custom_tool_call", "call_id":call.id, "name":call.codex_name, "input":input})
         }
         "tool_search_call" => {
             let mut item = source.as_object().cloned().unwrap_or_default();
@@ -303,9 +305,18 @@ fn codex_call(call: &Call<'_>) -> Value {
                 .or_else(|| call.original["arguments"].as_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| input.to_string());
-            json!({"type":"function_call", "call_id":call.id, "name":call.name, "arguments":arguments})
+            json!({"type":"function_call", "call_id":call.id, "name":call.codex_name, "arguments":arguments})
+        }
+    };
+    if matches!(
+        payload["type"].as_str(),
+        Some("function_call" | "custom_tool_call")
+    ) {
+        if let Some(namespace) = call.namespace {
+            payload["namespace"] = json!(namespace);
         }
     }
+    payload
 }
 
 fn codex_tool_output(call: &Call<'_>) -> Value {
@@ -395,7 +406,7 @@ fn install_claude(
     let export_copy = exports_dir.join("native/claude-code").join(&filename);
     write_lines(&export_copy, &lines)?;
 
-    let mut written = export_copy;
+    let mut written = export_copy.clone();
     if !skip_install {
         let proj_dir = home.join(".claude/projects").join(&encoded);
         written = match find_existing(&proj_dir, false, migration) {
@@ -417,6 +428,7 @@ fn install_claude(
         resume_cmd: format!("claude --resume {}", sid),
         session_id: sid,
         path: written,
+        export_path: export_copy,
         cd_hint: Some(migration.cwd.clone()),
     })
 }
@@ -740,6 +752,11 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(a.path, b.path, "second run must reuse the existing session");
+        assert_ne!(a.export_path, b.export_path);
+        for export in [a.export_path, b.export_path] {
+            assert!(export.starts_with(exports.path().join("native/codex")));
+            assert!(export.is_file());
+        }
         let count = walkdir::WalkDir::new(home.path().join(".codex/sessions"))
             .into_iter()
             .filter_map(Result::ok)
@@ -911,7 +928,7 @@ mod tests {
         assert_eq!(assistant["usage"]["output_tokens"], 0);
     }
 
-    const IMAGE_DATA: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jXioAAAAASUVORK5CYII=";
+    const IMAGE_DATA: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
 
     fn tool_history() -> Vec<CanonicalTurn> {
         let mut history = turns();
@@ -1038,14 +1055,11 @@ mod tests {
 
     #[test]
     fn claude_native_omits_images_beyond_per_image_limits_or_missing_a_header() {
-        const WIDE_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAH0EAAAABCAQAAAAWqDuvAAAAC0lEQVR42mP8/x8AAwMCAO+jXioAAAAASUVORK5CYII=";
+        const WIDE_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAH0EAAAABCAAAAACZyqz4AAAAHUlEQVR4nO3BAQEAAACAkP6v7ggKAAAAAAAAAKgBH0IAAWX13dsAAAAASUVORK5CYII=";
         const PNG_SIGNATURE: &str = "iVBORw0KGgo=";
         let dir = TempDir::new().unwrap();
-        let oversized = format!(
-            "{}{}",
-            IMAGE_DATA.trim_end_matches('='),
-            "A".repeat(10_000_001)
-        );
+        let mut oversized = IMAGE_DATA.trim_end_matches('=').to_string();
+        oversized.push_str(&"A".repeat(10_000_004 - oversized.len()));
         let history = [CanonicalTurn {
             role: "user".into(),
             content_blocks: json!([IMAGE_DATA, WIDE_PNG, PNG_SIGNATURE, &oversized]
@@ -1077,6 +1091,66 @@ mod tests {
             content[3]["type"], "text",
             "image exceeded Claude's encoded size limit"
         );
+    }
+
+    #[test]
+    fn native_omits_header_valid_truncated_images_in_messages_and_tool_results() {
+        const TRUNCATED_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptV";
+        let dir = TempDir::new().unwrap();
+        let mut history = turns();
+        history[0].content_blocks = json!([
+            {"type":"input_image", "image_url":format!("data:image/png;base64,{TRUNCATED_PNG}")}
+        ]);
+        history[1].content_blocks = json!([
+            {"type":"tool_use","id":"snapshot","name":"review_image","input":{}}
+        ]);
+        history.push(CanonicalTurn {
+            role: "tool".into(),
+            content_blocks: json!([{
+                "type":"tool_result","tool_use_id":"snapshot",
+                "content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":TRUNCATED_PNG}}]
+            }]),
+            ..Default::default()
+        });
+        let canonical_before = serde_json::to_value(&history).unwrap();
+        for target in ["claude-code", "codex"] {
+            let native = install_native(target, &history, dir.path(), dir.path(), dir.path(), true)
+                .unwrap()
+                .unwrap();
+            let records = read(&native.path);
+            let (user, result) = if target == "claude-code" {
+                (
+                    &records[1]["message"]["content"][0],
+                    &records[3]["message"]["content"][0]["content"][0],
+                )
+            } else {
+                let user = records
+                    .iter()
+                    .find(|row| row["payload"]["type"] == "message")
+                    .unwrap();
+                let result = records
+                    .iter()
+                    .find(|row| row["payload"]["type"] == "function_call_output")
+                    .unwrap();
+                (
+                    &user["payload"]["content"][0],
+                    &result["payload"]["output"][0],
+                )
+            };
+            assert!(
+                user["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("image omitted")),
+                "{target} message retained a truncated image"
+            );
+            assert!(
+                result["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("image omitted")),
+                "{target} tool output retained a truncated image"
+            );
+        }
+        assert_eq!(serde_json::to_value(&history).unwrap(), canonical_before);
     }
 
     #[test]
@@ -1136,6 +1210,101 @@ mod tests {
         assert_eq!(call["payload"]["execution"], "client");
         assert_eq!(output["payload"]["execution"], "client");
         assert_eq!(output["payload"]["tools"][0]["name"], "sample");
+    }
+
+    #[test]
+    fn claude_native_preserves_readable_tool_search_descriptors() {
+        let dir = TempDir::new().unwrap();
+        let mut history = turns();
+        history[1].content_blocks = json!([{
+            "type":"tool_use","codex_type":"tool_search_call",
+            "id":"find","name":"tool_search","input":{"query":"lookup"}
+        }]);
+        let descriptors = json!([{
+            "type":"function", "name":"look_up_foo", "description":"Find a particular foo",
+            "parameters":{"type":"object","properties":{"key":{"type":"string"}}}
+        }]);
+        history.push(CanonicalTurn {
+            role: "tool".into(),
+            content_blocks: json!([{
+                "type":"tool_result","codex_type":"tool_search_output",
+                "tool_use_id":"find","content":descriptors
+            }]),
+            ..Default::default()
+        });
+        let native = install_native(
+            "claude-code",
+            &history,
+            dir.path(),
+            dir.path(),
+            dir.path(),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let records = read(&native.path);
+        let content = &records[3]["message"]["content"][0]["content"];
+        let projected: Value = serde_json::from_str(
+            content
+                .as_str()
+                .expect("search results should be readable descriptor JSON"),
+        )
+        .unwrap();
+        assert_eq!(projected, descriptors);
+    }
+
+    #[test]
+    fn native_preserves_tool_namespaces_without_qualified_name_collisions() {
+        let dir = TempDir::new().unwrap();
+        let mut history = turns();
+        history[1].content_blocks = json!([{"type":"tool_use","codex_type":"function_call",
+            "id":"workspace","name":"inspect","input":{}}]);
+        history[1].metadata = json!({"payload_unmapped":{"namespace":"mcp__workspace"}});
+        history.push(CanonicalTurn {
+            role: "assistant".into(),
+            content_blocks: json!([
+                {"type":"tool_use","codex_type":"function_call","id":"other","namespace":"mcp__other","name":"inspect","input":{}},
+                {"type":"tool_use","codex_type":"function_call","id":"unqualified","name":"mcp__workspace__inspect","input":{}},
+                {"type":"tool_use","codex_type":"function_call","id":"repeat","namespace":"mcp__workspace","name":"inspect","input":{}}
+            ]),
+            ..Default::default()
+        });
+        let codex = install_native("codex", &history, dir.path(), dir.path(), dir.path(), true)
+            .unwrap()
+            .unwrap();
+        let codex_rows = read(&codex.path);
+        let calls: Vec<_> = codex_rows
+            .iter()
+            .map(|row| &row["payload"])
+            .filter(|item| item["type"] == "function_call")
+            .collect();
+        assert_eq!(calls[0]["namespace"], "mcp__workspace");
+        assert_eq!(calls[0]["name"], "inspect");
+        assert_eq!(calls[1]["namespace"], "mcp__other");
+        assert_eq!(calls[1]["name"], "inspect");
+        assert!(calls[2].get("namespace").is_none());
+        assert_eq!(calls[2]["name"], "mcp__workspace__inspect");
+        let claude = install_native(
+            "claude-code",
+            &history,
+            dir.path(),
+            dir.path(),
+            dir.path(),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let claude_rows = read(&claude.path);
+        let names: Vec<_> = claude_rows[2]["message"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|block| block["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names[0], "mcp__workspace__inspect");
+        assert_eq!(names[1], "mcp__other__inspect");
+        assert_ne!(names[0], names[2]);
+        assert_eq!(names[0], names[3]);
     }
 
     #[test]
