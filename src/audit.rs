@@ -1,8 +1,9 @@
-use serde_json::{json, Value};
-use std::fs;
-use std::path::Path;
 use crate::canonical::CanonicalTurn;
 use crate::session_import::ImportDiagnostics;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 pub fn create_audit_report(
     turns: &[CanonicalTurn],
@@ -21,18 +22,30 @@ pub fn create_audit_report(
             diagnostics.malformed_records,
         );
     }
-    match dropped_fields.get("unapproved_drops").and_then(|v| v.as_array()) {
+    match dropped_fields
+        .get("unapproved_drops")
+        .and_then(|v| v.as_array())
+    {
         Some(drops) if drops.is_empty() => {}
         Some(_) => {
-            anyhow::bail!("Unapproved dropped fields detected: {}", dropped_fields["unapproved_drops"]);
+            anyhow::bail!(
+                "Unapproved dropped fields detected: {}",
+                dropped_fields["unapproved_drops"]
+            );
         }
         None => anyhow::bail!("Dropped-field budget missing `unapproved_drops` array"),
     }
 
     let user_turns = turns.iter().filter(|t| t.role == "user").count();
     let assistant_turns = turns.iter().filter(|t| t.role == "assistant").count();
-    let tool_calls: usize = turns.iter().map(|t| t.tool_calls.as_array().map_or(0, |a| a.len())).sum();
-    let tool_results: usize = turns.iter().map(|t| t.tool_results.as_array().map_or(0, |a| a.len())).sum();
+    let tool_calls: usize = turns
+        .iter()
+        .map(|t| t.tool_calls.as_array().map_or(0, |a| a.len()))
+        .sum();
+    let tool_results: usize = turns
+        .iter()
+        .map(|t| t.tool_results.as_array().map_or(0, |a| a.len()))
+        .sum();
 
     let turn_lines = turns
         .iter()
@@ -43,7 +56,12 @@ pub fn create_audit_report(
     let warnings_section = if diagnostics.warnings.is_empty() {
         "None.".to_string()
     } else {
-        diagnostics.warnings.iter().map(|w| format!("- {}", w)).collect::<Vec<_>>().join("\n")
+        diagnostics
+            .warnings
+            .iter()
+            .map(|w| format!("- {}", w))
+            .collect::<Vec<_>>()
+            .join("\n")
     };
 
     let report = format!(
@@ -102,10 +120,16 @@ pub fn create_audit_report(
         "count": diagnostics.warnings.len(),
         "warnings": diagnostics.warnings,
     });
-    fs::write(output_dir.join("warnings.json"), serde_json::to_string_pretty(&warnings)?)?;
+    fs::write(
+        output_dir.join("warnings.json"),
+        serde_json::to_string_pretty(&warnings)?,
+    )?;
 
     // dropped-fields.json
-    fs::write(output_dir.join("dropped-fields.json"), serde_json::to_string_pretty(dropped_fields)?)?;
+    fs::write(
+        output_dir.join("dropped-fields.json"),
+        serde_json::to_string_pretty(dropped_fields)?,
+    )?;
 
     // import-diagnostics.json
     fs::write(
@@ -121,6 +145,7 @@ pub fn create_ci_gate_report(
     diagnostics: &ImportDiagnostics,
     dropped_fields: &Value,
     targets: &[String],
+    native_exports: &BTreeMap<String, Option<PathBuf>>,
     output_root: &Path,
 ) -> anyhow::Result<()> {
     let audit_dir = output_root.join("audit");
@@ -140,12 +165,14 @@ pub fn create_ci_gate_report(
             .ok()
             .and_then(|v| v.as_array().map(|arr| arr.len() == turns.len()))
             .unwrap_or(false);
-    let hashes_present = turns.iter().all(|turn| {
-        is_sha256_hex(&turn.raw_sha256) && is_sha256_hex(&turn.canonical_sha256)
-    });
+    let hashes_present = turns
+        .iter()
+        .all(|turn| is_sha256_hex(&turn.raw_sha256) && is_sha256_hex(&turn.canonical_sha256));
     let replay_hashes_match = replay_hashes_match(output_root, turns).unwrap_or(false);
     let exports_nonempty = exports_nonempty(output_root, targets);
-    let exports_match_canonical = exports_match_canonical(output_root, targets, turns).unwrap_or(false);
+    let native_exports_valid = native_exports_valid(targets, native_exports);
+    let exports_match_canonical =
+        exports_match_canonical(output_root, targets, turns).unwrap_or(false);
 
     let checks = json!({
         "accounting_balanced": accounting_balanced,
@@ -154,6 +181,7 @@ pub fn create_ci_gate_report(
         "hashes_present": hashes_present,
         "replay_hashes_match": replay_hashes_match,
         "exports_nonempty": exports_nonempty,
+        "native_exports_valid": native_exports_valid,
         "exports_match_canonical": exports_match_canonical,
     });
 
@@ -175,6 +203,9 @@ pub fn create_ci_gate_report(
         "failures": failures,
         "targets": targets,
         "canonical_turns": turns.len(),
+        "active_replay_turns": turns.iter().filter(|turn| turn.is_active_replay()).count(),
+        "native_exports": native_exports,
+        "native_exports_generated": native_exports.values().filter(|path| path.is_some()).count(),
     });
     fs::write(
         audit_dir.join("ci-gate.json"),
@@ -221,14 +252,8 @@ fn exports_nonempty(output_root: &Path, targets: &[String]) -> bool {
         return false;
     }
     targets.iter().all(|target| match target.as_str() {
-        "codex" => {
-            has_nonempty_file(&exports_dir.join("codex-like.session.jsonl"))
-                && has_any_file(&exports_dir.join("native/codex"))
-        }
-        "claude-code" => {
-            has_nonempty_file(&exports_dir.join("claude-code-like.session.jsonl"))
-                && has_any_file(&exports_dir.join("native/claude-code"))
-        }
+        "codex" => has_nonempty_file(&exports_dir.join("codex-like.session.jsonl")),
+        "claude-code" => has_nonempty_file(&exports_dir.join("claude-code-like.session.jsonl")),
         "kiro" => has_nonempty_file(&exports_dir.join("kiro-session.json")),
         "opencode" => has_nonempty_file(&exports_dir.join("opencode-like.session.jsonl")),
         _ => false,
@@ -236,17 +261,25 @@ fn exports_nonempty(output_root: &Path, targets: &[String]) -> bool {
 }
 
 fn has_nonempty_file(path: &Path) -> bool {
-    fs::metadata(path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+    fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
 }
 
-fn has_any_file(path: &Path) -> bool {
-    fs::read_dir(path)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .any(|entry| entry.path().is_file())
+fn native_exports_valid(
+    targets: &[String],
+    native_exports: &BTreeMap<String, Option<PathBuf>>,
+) -> bool {
+    // An explicit None records an archival-only result from this invocation.
+    // Do not treat an unrelated file from an earlier run as a generated export.
+    targets
+        .iter()
+        .filter(|target| matches!(target.as_str(), "codex" | "claude-code"))
+        .all(|target| match native_exports.get(target) {
+            Some(Some(path)) => has_nonempty_file(path),
+            Some(None) => true,
+            None => false,
         })
-        .unwrap_or(false)
 }
 
 fn exports_match_canonical(
@@ -271,15 +304,19 @@ fn export_canonical_sidecars(output_root: &Path, target: &str) -> anyhow::Result
     let exports_dir = output_root.join("exports");
     match target {
         "codex" => jsonl_canonical_sidecars(&exports_dir.join("codex-like.session.jsonl")),
-        "claude-code" => jsonl_canonical_sidecars(&exports_dir.join("claude-code-like.session.jsonl")),
+        "claude-code" => {
+            jsonl_canonical_sidecars(&exports_dir.join("claude-code-like.session.jsonl"))
+        }
         "opencode" => jsonl_canonical_sidecars(&exports_dir.join("opencode-like.session.jsonl")),
-        "kiro" => Ok(read_json_file(&exports_dir.join("kiro-session.json"))?["turns"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|turn| turn["agent_airlift_canonical"].clone())
-            .collect()),
+        "kiro" => Ok(
+            read_json_file(&exports_dir.join("kiro-session.json"))?["turns"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|turn| turn["agent_airlift_canonical"].clone())
+                .collect(),
+        ),
         _ => anyhow::bail!("Unsupported target in CI gate: {}", target),
     }
 }
@@ -303,7 +340,13 @@ pub fn looks_like_secret(s: &str) -> bool {
         return true;
     }
     // A `token`-style assignment followed by a non-trivial value.
-    for marker in ["token\":\"", "token=", "token: \"", "api_key\":\"", "api_key="] {
+    for marker in [
+        "token\":\"",
+        "token=",
+        "token: \"",
+        "api_key\":\"",
+        "api_key=",
+    ] {
         if let Some(idx) = lower.find(marker) {
             let value: String = lower[idx + marker.len()..]
                 .chars()
@@ -336,6 +379,25 @@ mod tests {
             metadata: json!({}),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn native_export_gate_requires_this_runs_explicit_outcome() {
+        let temp = TempDir::new().unwrap();
+        let stale_dir = temp.path().join("exports/native/codex");
+        fs::create_dir_all(&stale_dir).unwrap();
+        fs::write(stale_dir.join("stale.jsonl"), "old export").unwrap();
+        let targets = vec!["codex".to_string()];
+        assert!(!native_exports_valid(&targets, &BTreeMap::new()));
+        let mut outcomes = BTreeMap::from([("codex".to_string(), None)]);
+        assert!(native_exports_valid(&targets, &outcomes));
+        let generated = stale_dir.join("generated.jsonl");
+        outcomes.insert("codex".to_string(), Some(generated.clone()));
+        assert!(!native_exports_valid(&targets, &outcomes));
+        fs::write(&generated, "").unwrap();
+        assert!(!native_exports_valid(&targets, &outcomes));
+        fs::write(&generated, "new export").unwrap();
+        assert!(native_exports_valid(&targets, &outcomes));
     }
 
     #[test]
@@ -390,19 +452,39 @@ mod tests {
             ..Default::default()
         };
         let dir = TempDir::new().unwrap();
-        create_audit_report(&turns, &diag, &json!({"unapproved_drops": []}), "claude-code", dir.path()).unwrap();
+        create_audit_report(
+            &turns,
+            &diag,
+            &json!({"unapproved_drops": []}),
+            "claude-code",
+            dir.path(),
+        )
+        .unwrap();
 
-        for name in ["conversion-report.md", "warnings.json", "dropped-fields.json", "import-diagnostics.json"] {
+        for name in [
+            "conversion-report.md",
+            "warnings.json",
+            "dropped-fields.json",
+            "import-diagnostics.json",
+        ] {
             let content = fs::read_to_string(dir.path().join(name)).unwrap();
-            assert!(!looks_like_secret(&content), "{} appears to contain a secret-like string", name);
+            assert!(
+                !looks_like_secret(&content),
+                "{} appears to contain a secret-like string",
+                name
+            );
         }
     }
 
     #[test]
     fn test_secret_guard_distinguishes_value_from_var_name() {
-        assert!(!looks_like_secret("Marginlab live fetch failed: connection refused."));
+        assert!(!looks_like_secret(
+            "Marginlab live fetch failed: connection refused."
+        ));
         // Actual leaked values are caught.
-        assert!(looks_like_secret("Authorization: Bearer eyJhbGciOiJIUzI1Ni) leaked"));
+        assert!(looks_like_secret(
+            "Authorization: Bearer eyJhbGciOiJIUzI1Ni) leaked"
+        ));
         assert!(looks_like_secret("{\"token\":\"abcd1234efgh5678\"}"));
     }
 
@@ -414,7 +496,8 @@ mod tests {
             ..Default::default()
         };
         let dir = TempDir::new().unwrap();
-        let err = create_audit_report(&turns, &diag, &json!({}), "claude-code", dir.path()).unwrap_err();
+        let err =
+            create_audit_report(&turns, &diag, &json!({}), "claude-code", dir.path()).unwrap_err();
         assert!(err.to_string().contains("unapproved_drops"));
     }
 
@@ -432,7 +515,8 @@ mod tests {
             &json!({"unapproved_drops": [{"field": "message.secret"}]}),
             "claude-code",
             dir.path(),
-        ).unwrap_err();
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("Unapproved dropped fields"));
     }
 }

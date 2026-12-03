@@ -186,15 +186,23 @@ fn run_migration(
         .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
         .unwrap_or_else(|| std::path::PathBuf::from("."));
     let exports_dir = config.output_dir.join("exports");
+    let mut native_exports = std::collections::BTreeMap::new();
     for target in &config.target_providers {
-        if let Some(res) = native_session::install_native(
+        let result = native_session::install_native(
             target,
             &canonical_turns,
             &config.project_path,
             &home,
             &exports_dir,
             !native_install,
-        )? {
+        )?;
+        if matches!(target.as_str(), "codex" | "claude-code") {
+            native_exports.insert(
+                target.clone(),
+                result.as_ref().map(|res| res.export_path.clone()),
+            );
+        }
+        if let Some(res) = result {
             if native_install {
                 println!("✅ Native {} session: {}", target, res.path.display());
                 println!("   To resume:");
@@ -205,6 +213,11 @@ fn run_migration(
             } else {
                 println!("📦 Native {} export copy: {}", target, res.path.display());
             }
+        } else if matches!(target.as_str(), "codex" | "claude-code") {
+            println!(
+                "📦 {} archive exported; no active conversation content remains for native resume.",
+                target
+            );
         }
     }
 
@@ -238,6 +251,7 @@ fn run_migration(
         &diagnostics,
         &dropped_fields,
         &config.target_providers,
+        &native_exports,
         &config.output_dir,
     )?;
 
@@ -258,8 +272,7 @@ fn run_migration(
 fn replay_line(turn: &canonical::CanonicalTurn) -> String {
     serde_json::json!({
         "type": "airlift_replay_record",
-        "replayable": matches!(turn.role.as_str(), "user" | "assistant" | "tool")
-            && turn.metadata["airlift"]["excluded_reason"].is_null(),
+        "replayable": turn.is_active_replay(),
         "record_type": turn.record_type,
         "canonical_sha256": turn.canonical_sha256,
         "canonical": turn,
@@ -323,7 +336,7 @@ mod tests {
     fn replay_line_wraps_non_message_records_as_metadata() {
         let turn = canonical::CanonicalTurn {
             id: "s1".into(),
-            role: "summary".into(),
+            role: "metadata".into(),
             content: "Compaction summary".into(),
             record_type: "summary".into(),
             canonical_sha256: "hash".into(),
@@ -334,7 +347,7 @@ mod tests {
         let line: serde_json::Value = serde_json::from_str(&replay_line(&turn)).unwrap();
         assert_eq!(line["type"], "airlift_replay_record");
         assert_eq!(line["replayable"], false);
-        assert_eq!(line["canonical"]["role"], "summary");
+        assert_eq!(line["canonical"]["role"], "metadata");
         assert_eq!(line["canonical_sha256"], "hash");
     }
 

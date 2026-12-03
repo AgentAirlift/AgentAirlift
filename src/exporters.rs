@@ -101,7 +101,7 @@ fn export_kiro(turns: &[CanonicalTurn], output_dir: &std::path::Path) -> anyhow:
 
     let active: Vec<CanonicalTurn> = turns
         .iter()
-        .filter(|t| t.metadata["airlift"]["excluded_reason"].is_null())
+        .filter(|t| t.is_active_replay())
         .cloned()
         .collect();
     let turns = active.as_slice();
@@ -120,8 +120,9 @@ fn export_kiro(turns: &[CanonicalTurn], output_dir: &std::path::Path) -> anyhow:
     std::fs::write(
         spec_dir.join("design.md"),
         format!(
-            "# Design\n\n## Preserved Decisions\n{}\n",
-            records_section(&records)
+            "# Design\n\n## Preserved Decisions\n{}\n\n## Preserved Context\n{}\n",
+            records_section(&records),
+            preserved_context(turns)
         ),
     )?;
     std::fs::write(
@@ -166,8 +167,31 @@ fn first_user_content(turns: &[CanonicalTurn]) -> &str {
     turns
         .iter()
         .find(|t| t.role == "user")
+        .or_else(|| last_context(turns))
         .map(|t| t.content.as_str())
-        .unwrap_or("No user turns found in session.")
+        .unwrap_or(
+            "No active request remains. Review the archived session before starting new work.",
+        )
+}
+
+fn last_context(turns: &[CanonicalTurn]) -> Option<&CanonicalTurn> {
+    turns
+        .iter()
+        .rev()
+        .find(|t| matches!(t.role.as_str(), "summary" | "developer"))
+}
+
+fn preserved_context(turns: &[CanonicalTurn]) -> String {
+    let context: Vec<String> = turns
+        .iter()
+        .filter(|t| matches!(t.role.as_str(), "summary" | "developer"))
+        .map(|t| format!("### {} ({})\n\n{}", t.role, t.id, t.content))
+        .collect();
+    if context.is_empty() {
+        "No surviving summary or developer context recorded.".into()
+    } else {
+        context.join("\n\n")
+    }
 }
 
 fn current_objective(turns: &[CanonicalTurn]) -> String {
@@ -181,7 +205,12 @@ fn current_objective(turns: &[CanonicalTurn]) -> String {
             )
         }
         (Some(u), _) => short_text(&u.content, 240),
-        (None, _) => "Review migrated session and determine next action.".into(),
+        (None, _) => last_context(turns)
+            .map(|t| short_text(&t.content, 240))
+            .unwrap_or_else(|| {
+                "No active request remains. Review the archived session before starting new work."
+                    .into()
+            }),
     }
 }
 
@@ -494,7 +523,17 @@ fn next_task(turns: &[CanonicalTurn]) -> String {
             // Last turn is a user message — still open.
             u.content.chars().take(200).collect::<String>()
         }
-        (None, _) => "No user turns found. Review session and determine next action.".into(),
+        (None, _) => last_context(turns)
+            .map(|t| {
+                format!(
+                    "Review the preserved context and determine the next action: {}",
+                    short_text(&t.content, 200)
+                )
+            })
+            .unwrap_or_else(|| {
+                "No active request remains. Review the archived session before starting new work."
+                    .into()
+            }),
     }
 }
 
@@ -508,7 +547,7 @@ pub fn create_handoff_docs(
     std::fs::create_dir_all(output_dir)?;
     let active: Vec<CanonicalTurn> = turns
         .iter()
-        .filter(|t| t.metadata["airlift"]["excluded_reason"].is_null())
+        .filter(|t| t.is_active_replay())
         .cloned()
         .collect();
     let turns = active.as_slice();
@@ -561,6 +600,9 @@ Provider health signal triggered failover or explicit export was requested.
 ## Decisions Made
 {records}
 
+## Preserved Context
+{context}
+
 ## Commands Run
 {commands}
 
@@ -576,7 +618,7 @@ Provider health signal triggered failover or explicit export was requested.
 1. Read `AGENTS.md` for project context and constraints.
 2. Review the canonical session in `normalized/canonical-session.json`.
 3. Inspect the repo snapshot in `raw/repo-snapshot.json` for file contents.
-4. Continue from the last user message above.
+4. Continue from the surviving request or preserved context above.
 
 ## Resume Prompt
 ```
@@ -588,7 +630,8 @@ Read AGENTS.md for full context, then continue where the session left off.
 ## Resume Compatibility
 Readable target exports preserve the canonical archive, including inactive history.
 Native-shaped copies under `exports/native/` contain the surviving conversation;
-installation requires `--native-install`. Native resume depends on the destination
+no native copy is generated when no replayable content remains. Installation
+requires `--native-install`. Native resume depends on the destination
 agent version and context window. No remote token counting or automatic truncation
 is performed. Use this handoff to seed a fresh session when needed.
 
@@ -608,6 +651,7 @@ is performed. Use this handoff to seed a fresh session when needed.
         last_user = last_user.chars().take(200).collect::<String>(),
         files_section = files_section,
         records = records_section(&handoff_records),
+        context = preserved_context(turns),
         commands = commands.join("\n"),
         errors = errors.join("\n"),
     );
@@ -660,6 +704,9 @@ The session has been migrated to: {targets}.
 ## Preserved Decision Records
 {records}
 
+## Preserved Context
+{context}
+
 ## Do Not Repeat
 - Re-importing the session from scratch.
 - Re-generating files already present in the `exports/` directory.
@@ -688,6 +735,7 @@ cargo test
         files_inspect = files_inspect,
         completed_str = completed_str,
         records = records_section(&handoff_records),
+        context = preserved_context(turns),
         next_task = next_task_str,
         health = health_summary(ctx.provider_health, ctx.source),
     );

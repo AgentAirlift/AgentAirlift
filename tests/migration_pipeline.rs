@@ -378,3 +378,191 @@ fn handoff_handles_multibyte_text_at_preview_boundary() {
         String::from_utf8_lossy(&result.stderr)
     );
 }
+
+fn migrate_history_fixture(root: &std::path::Path, records: &[Value]) -> std::process::Output {
+    let session = root.join("session.jsonl");
+    let project = root.join("project");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        &session,
+        records
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    Command::new(env!("CARGO_BIN_EXE_agent-airlift"))
+        .args([
+            "migrate",
+            "--source",
+            "codex",
+            "--targets",
+            "codex,claude-code,kiro,opencode",
+            "--provider-health",
+            "none",
+            "--native-install",
+        ])
+        .arg("--session")
+        .arg(session)
+        .arg("--project")
+        .arg(project)
+        .arg("--out")
+        .arg(root.join("out"))
+        .arg("--native-home")
+        .arg(root.join("home"))
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn rolled_back_compaction_cannot_contribute_handoff_commands_or_errors() {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let records = [
+        json!({"type":"response_item", "payload":{"type":"message", "role":"user", "content":[{"type":"input_text", "text":"Keep this request"}]}}),
+        json!({"type":"response_item", "payload":{"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":"Kept answer"}]}}),
+        json!({"type":"response_item", "payload":{"type":"message", "role":"user", "content":[{"type":"input_text", "text":"Undo this request"}]}}),
+        json!({"type":"compacted", "payload":{"message":"cargo run -- obsolete-task\nerror from discarded request\nDECISION(obsolete): discard this choice"}}),
+        json!({"type":"event_msg", "payload":{"type":"thread_rolled_back", "num_turns":1}}),
+        json!({"type":"response_item", "payload":{"type":"message", "role":"user", "content":[{"type":"input_text", "text":"Continue the kept request"}]}}),
+    ];
+    let result = migrate_history_fixture(temp.path(), &records);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let out = temp.path().join("out");
+    for path in [
+        "exports/HANDOFF.md",
+        "exports/AGENTS.md",
+        "exports/.kiro/specs/agent-airlift-handoff/design.md",
+    ] {
+        let text = fs::read_to_string(out.join(path)).unwrap();
+        for discarded in [
+            "obsolete-task",
+            "error from discarded request",
+            "discard this choice",
+        ] {
+            assert!(
+                !text.contains(discarded),
+                "{path} contains {discarded}: {text}"
+            );
+        }
+    }
+    assert!(read_json(&out.join("normalized/canonical-session.json"))
+        .to_string()
+        .contains("obsolete-task"));
+}
+
+fn assert_context_only_history(role: &str) {
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let context = format!(
+        "Only remaining context for the next agent. {} Preserve the final constraint.",
+        "Continue carefully. ".repeat(30)
+    );
+    let compacted = if role == "summary" {
+        json!({"type":"compacted", "payload":{"message":context}})
+    } else {
+        json!({"type":"compacted", "payload":{"replacement_history":[{"type":"message", "role":role, "content":[{"type":"input_text", "text":context}]}]}})
+    };
+    let records = [
+        json!({"type":"response_item", "payload":{"type":"message", "role":"user", "content":[{"type":"input_text", "text":"Superseded request"}]}}),
+        compacted,
+    ];
+    let result = migrate_history_fixture(temp.path(), &records);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let out = temp.path().join("out");
+    let replay = read_jsonl(&out.join("replay/agent-airlift.session.jsonl"));
+    let active: Vec<_> = replay
+        .iter()
+        .filter(|row| row["replayable"] == true)
+        .collect();
+    assert_eq!(active.len(), 1, "{replay:?}");
+    assert_eq!(active[0]["canonical"]["role"], role);
+    assert_eq!(active[0]["canonical"]["content"], context);
+    for path in [
+        "exports/HANDOFF.md",
+        "exports/AGENTS.md",
+        "exports/.kiro/specs/agent-airlift-handoff/design.md",
+    ] {
+        let text = fs::read_to_string(out.join(path)).unwrap();
+        assert!(
+            text.contains(&context),
+            "{path} omits full surviving context: {text}"
+        );
+        assert!(!text.contains("Superseded request"), "{path}: {text}");
+        assert!(!text.contains("No user turns found"), "{path}: {text}");
+    }
+}
+
+#[test]
+fn plaintext_compaction_summary_is_replayable_and_preserved_in_handoffs() {
+    assert_context_only_history("summary");
+}
+
+#[test]
+fn active_developer_context_is_replayable_and_preserved_in_handoffs() {
+    assert_context_only_history("developer");
+}
+
+#[test]
+fn fully_rolled_back_history_exports_an_archive_without_native_sessions() {
+    use serde_json::json;
+    for stale in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let out = temp.path().join("out");
+        if stale {
+            for target in ["codex", "claude-code"] {
+                let dir = out.join("exports/native").join(target);
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("old.jsonl"), "Old export from an earlier run\n").unwrap();
+            }
+        }
+        let result = migrate_history_fixture(
+            temp.path(),
+            &[
+                json!({"type":"response_item", "payload":{"type":"message", "role":"user", "content":[{"type":"input_text", "text":"Undo the only request"}]}}),
+                json!({"type":"event_msg", "payload":{"type":"thread_rolled_back", "num_turns":1}}),
+            ],
+        );
+        assert!(
+            result.status.success(),
+            "stale={stale}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let gate = read_json(&out.join("audit/ci-gate.json"));
+        assert_eq!(gate["passed"], true);
+        assert_eq!(gate["native_exports_generated"], 0);
+        assert_eq!(
+            gate["native_exports"],
+            json!({"codex":null, "claude-code":null})
+        );
+        assert!(!temp.path().join("home/.codex").exists());
+        assert!(!temp.path().join("home/.claude").exists());
+        assert!(read_jsonl(&out.join("replay/agent-airlift.session.jsonl"))
+            .iter()
+            .all(|r| r["replayable"] == false));
+        assert!(read_json(&out.join("normalized/canonical-session.json"))
+            .to_string()
+            .contains("Undo the only request"));
+        for target in ["codex", "claude-code"] {
+            let dir = out.join("exports/native").join(target);
+            if stale {
+                assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+                assert_eq!(
+                    fs::read_to_string(dir.join("old.jsonl")).unwrap(),
+                    "Old export from an earlier run\n"
+                );
+            } else {
+                assert!(!dir.exists());
+            }
+        }
+    }
+}
