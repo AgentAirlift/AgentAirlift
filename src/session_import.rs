@@ -5,6 +5,10 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
+#[cfg(test)]
+#[path = "codex_import_tests.rs"]
+mod codex_import_tests;
+
 /// A single imported turn with structured extras preserved where available.
 /// `raw` always retains the original JSON line so no information is lost.
 #[derive(Debug, Default)]
@@ -20,6 +24,8 @@ pub struct SessionTurn {
     pub content_blocks: Vec<Value>,
     pub tool_calls: Vec<Value>,
     pub tool_results: Vec<Value>,
+    /// Import-derived provenance, kept separate from the unchanged source row.
+    pub annotations: Value,
 }
 
 /// Diagnostics describing how the import went, surfaced in audit artifacts.
@@ -93,7 +99,7 @@ pub fn import_session(path: &Path) -> anyhow::Result<(Vec<SessionTurn>, ImportDi
                     turn.role = Some("summary".to_string());
                 }
                 previous_was_compact_boundary = false;
-                if is_duplicate_response_item(&turns, &turn) {
+                if merge_codex_mirror(&mut turns, &mut turn) {
                     diag.lines_skipped += 1;
                     diag.intentionally_skipped_records += 1;
                     if let Some(w) = warning {
@@ -180,6 +186,20 @@ fn classify_and_extract(raw: Value, line_num: usize, raw_sha256: String) -> Line
             "user" | "assistant" => return extract_claude_message(raw, &ty, line_num, raw_sha256),
             "event_msg" => return extract_codex_event(raw, line_num, raw_sha256),
             "response_item" => return extract_codex_response_item(raw, line_num, raw_sha256),
+            "inter_agent_communication" => {
+                return extract_codex_agent_note(raw, line_num, raw_sha256)
+            }
+            "compacted" => {
+                return preserve_record(
+                    raw,
+                    line_num,
+                    raw_sha256,
+                    "compacted",
+                    FormatKind::Codex,
+                    false,
+                    None,
+                )
+            }
             t if CODEX_SKIP_TYPES.contains(&t) => {
                 return LineOutcome::Skip(FormatKind::Codex, None);
             }
@@ -248,6 +268,7 @@ fn extract_flat(raw: Value, source_line: usize, raw_sha256: String) -> LineOutco
         tool_calls: Vec::new(),
         tool_results: Vec::new(),
         raw,
+        ..Default::default()
     };
     LineOutcome::Turn(turn, FormatKind::Flat, false, None)
 }
@@ -324,6 +345,7 @@ fn extract_claude_message(
         tool_calls,
         tool_results,
         raw,
+        ..Default::default()
     };
     LineOutcome::Turn(turn, FormatKind::ClaudeCode, false, None)
 }
@@ -372,41 +394,150 @@ fn extract_codex_event(raw: Value, line_num: usize, raw_sha256: String) -> LineO
         tool_calls: Vec::new(),
         tool_results: Vec::new(),
         raw,
+        ..Default::default()
     };
     LineOutcome::Turn(turn, FormatKind::Codex, false, None)
 }
 
 fn extract_codex_response_item(raw: Value, line_num: usize, raw_sha256: String) -> LineOutcome {
     let payload = raw.get("payload").cloned().unwrap_or(Value::Null);
-    let content_value = payload.get("content").or_else(|| payload.get("message"));
-    let content = content_value.and_then(value_to_text).unwrap_or_default();
-    let role = payload
-        .get("role")
-        .and_then(|v| v.as_str())
-        .unwrap_or("assistant")
-        .to_string();
-    let turn = SessionTurn {
+    let ptype = payload.get("type").and_then(Value::as_str).unwrap_or("");
+    let mut turn = SessionTurn {
         id: payload
             .get("id")
-            .and_then(|v| v.as_str())
+            .and_then(Value::as_str)
             .map(str::to_string),
-        role: Some(role),
-        content: Some(content),
         timestamp: raw
             .get("timestamp")
-            .and_then(|v| v.as_str())
+            .and_then(Value::as_str)
             .map(str::to_string),
-        record_type: "response_item".to_string(),
+        record_type: "response_item".into(),
         source_line: line_num,
         raw_sha256,
-        content_blocks: content_value
-            .map(content_value_to_blocks)
-            .unwrap_or_default(),
-        tool_calls: Vec::new(),
-        tool_results: Vec::new(),
         raw,
+        ..Default::default()
     };
+    match ptype {
+        "message" | "" if ptype == "message" || payload.get("role").is_some() => {
+            turn.role = Some(
+                payload
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("metadata")
+                    .into(),
+            );
+            let content = payload.get("content").or_else(|| payload.get("message"));
+            turn.content_blocks = content.map(content_value_to_blocks).unwrap_or_default();
+            turn.content = Some(message_text(&turn.content_blocks));
+        }
+        "function_call" | "custom_tool_call" | "tool_search_call" => {
+            let input = if ptype == "custom_tool_call" {
+                json!({"input": payload.get("input").cloned().unwrap_or(Value::Null)})
+            } else {
+                let args = payload.get("arguments").cloned().unwrap_or(Value::Null);
+                let parsed = args
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .unwrap_or_else(|| args.clone());
+                if parsed.is_object() {
+                    parsed
+                } else {
+                    json!({"arguments":args})
+                }
+            };
+            let call = json!({
+                "type":"tool_use", "id":payload.get("call_id").or_else(|| payload.get("id")),
+                "name":payload.get("name").and_then(Value::as_str).unwrap_or(if ptype == "tool_search_call" {"tool_search"} else {"tool"}),
+                "input":input, "codex_type":ptype
+            });
+            turn.role = Some("assistant".into());
+            turn.tool_calls.push(call.clone());
+            turn.content_blocks.push(call);
+            turn.content = Some(synthesize_content(&[], &turn.tool_calls, &[]));
+        }
+        "function_call_output" | "custom_tool_call_output" | "tool_search_output" => {
+            let output = if ptype == "tool_search_output" {
+                payload.get("tools")
+            } else {
+                payload.get("output")
+            };
+            let result = json!({"type":"tool_result", "tool_use_id":payload.get("call_id"), "content":output.cloned().unwrap_or(Value::Null), "codex_type":ptype});
+            turn.role = Some("tool".into());
+            turn.tool_results.push(result.clone());
+            turn.content_blocks.push(result);
+            turn.content = Some(synthesize_content(&[], &[], &turn.tool_results));
+        }
+        "agent_message" => return extract_codex_agent_note(turn.raw, line_num, turn.raw_sha256),
+        "web_search_call" => {
+            let text = format!(
+                "[Codex web search: {}. Search results are not recorded in this item.]",
+                payload.get("action").unwrap_or(&Value::Null)
+            );
+            turn.role = Some("assistant".into());
+            turn.content_blocks
+                .push(json!({"type":"text", "text":text}));
+            turn.content = Some(text);
+        }
+        other => {
+            return preserve_record(
+                turn.raw,
+                line_num,
+                turn.raw_sha256,
+                "response_item",
+                FormatKind::Codex,
+                true,
+                Some(format!(
+                    "Line {line_num}: preserved non-conversational Codex response item '{other}'"
+                )),
+            );
+        }
+    }
     LineOutcome::Turn(turn, FormatKind::Codex, false, None)
+}
+
+fn extract_codex_agent_note(raw: Value, line_num: usize, raw_sha256: String) -> LineOutcome {
+    let payload = raw.get("payload").cloned().unwrap_or(Value::Null);
+    let text = format!(
+        "[Codex agent message from {} to {}]\n{}",
+        payload
+            .get("author")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown"),
+        payload
+            .get("recipient")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown"),
+        payload
+            .get("content")
+            .and_then(value_to_text)
+            .unwrap_or_default()
+    );
+    let mut turn = preserved_turn(
+        raw,
+        line_num,
+        raw_sha256,
+        "agent_message",
+        "user",
+        text.clone(),
+    );
+    turn.content_blocks = vec![json!({"type":"text", "text":text})];
+    turn.annotations = json!({"agent_message":true});
+    LineOutcome::Turn(turn, FormatKind::Codex, false, None)
+}
+
+fn message_text(blocks: &[Value]) -> String {
+    blocks
+        .iter()
+        .filter_map(|b| match b.get("type").and_then(Value::as_str) {
+            Some("text" | "input_text" | "output_text") => b.get("text").and_then(Value::as_str),
+            Some("refusal") => b
+                .get("refusal")
+                .or_else(|| b.get("text"))
+                .and_then(Value::as_str),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn preserve_record(
@@ -470,6 +601,7 @@ fn preserved_turn(
         tool_calls: Vec::new(),
         tool_results: Vec::new(),
         raw,
+        ..Default::default()
     }
 }
 
@@ -507,16 +639,54 @@ fn synthesize_content(texts: &[String], tool_calls: &[Value], tool_results: &[Va
     String::new()
 }
 
-fn is_duplicate_response_item(existing: &[SessionTurn], candidate: &SessionTurn) -> bool {
-    if candidate.record_type != "response_item" {
+/// Match each UI event to one neighboring model message, retaining the richer
+/// response and the original event as provenance. Timestamps often differ.
+fn merge_codex_mirror(existing: &mut [SessionTurn], candidate: &mut SessionTurn) -> bool {
+    fn message(turn: &SessionTurn) -> bool {
+        (turn.record_type == "response_item" && turn.raw["payload"]["type"] == "message")
+            || (turn.record_type == "event_msg"
+                && matches!(
+                    turn.raw["payload"]["type"].as_str(),
+                    Some("user_message" | "agent_message")
+                ))
+    }
+    if !message(candidate) {
         return false;
     }
-    existing.iter().rev().any(|turn| {
-        turn.role == candidate.role
-            && turn.timestamp == candidate.timestamp
-            && turn.content == candidate.content
-            && turn.record_type == "event_msg"
-    })
+    let Some(previous) = existing.iter_mut().rev().find(|turn| {
+        matches!(turn.role.as_deref(), Some("user" | "assistant" | "tool"))
+            || matches!(
+                turn.raw["payload"]["type"].as_str(),
+                Some("task_started" | "turn_started" | "thread_rolled_back")
+            )
+            || turn.record_type == "compacted"
+    }) else {
+        return false;
+    };
+    if !message(previous)
+        || previous.record_type == candidate.record_type
+        || previous.role != candidate.role
+        || previous.content != candidate.content
+        || !previous.annotations["event_mirror"].is_null()
+    {
+        return false;
+    }
+    let event = if previous.record_type == "event_msg" {
+        std::mem::replace(previous, std::mem::take(candidate))
+    } else {
+        std::mem::take(candidate)
+    };
+    if !previous.annotations.is_object() {
+        previous.annotations = json!({});
+    }
+    previous.annotations["event_mirror"] =
+        json!({"source_line":event.source_line, "raw_sha256":event.raw_sha256, "raw":event.raw});
+    for block in event.content_blocks {
+        if block["type"] == "input_image" && !previous.content_blocks.contains(&block) {
+            previous.content_blocks.push(block);
+        }
+    }
+    true
 }
 
 fn is_compact_boundary_turn(turn: &SessionTurn) -> bool {
@@ -704,7 +874,13 @@ mod tests {
         assert_eq!(turns.len(), 4, "got {} turns", turns.len());
         assert_eq!(turns[0].role.as_deref(), Some("user"));
         assert_eq!(turns[1].role.as_deref(), Some("assistant"));
-        assert!(!turns.iter().any(|t| t.record_type == "response_item"));
+        assert_eq!(
+            turns
+                .iter()
+                .filter(|t| t.record_type == "response_item")
+                .count(),
+            1
+        );
     }
 
     #[test]

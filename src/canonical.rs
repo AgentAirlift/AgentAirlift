@@ -1,6 +1,6 @@
+use crate::session_import::SessionTurn;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use crate::session_import::SessionTurn;
 
 /// Canonical, deterministic representation of a single turn.
 ///
@@ -27,8 +27,16 @@ pub struct CanonicalTurn {
 }
 
 /// Top-level keys that are mapped into canonical fields (not copied to metadata).
-const MAPPED_TOP_KEYS: &[&str] =
-    &["id", "uuid", "role", "content", "timestamp", "type", "message", "payload"];
+const MAPPED_TOP_KEYS: &[&str] = &[
+    "id",
+    "uuid",
+    "role",
+    "content",
+    "timestamp",
+    "type",
+    "message",
+    "payload",
+];
 
 pub fn normalize_turns(
     turns: Vec<SessionTurn>,
@@ -59,8 +67,26 @@ pub fn normalize_turns(
                     metadata[key] = value.clone();
                 }
             }
-            preserve_unmapped_nested(obj.get("message"), "message", &mut metadata, &mut preserved_nested);
-            preserve_unmapped_nested(obj.get("payload"), "payload", &mut metadata, &mut preserved_nested);
+            preserve_unmapped_nested(
+                obj.get("message"),
+                "message",
+                &mut metadata,
+                &mut preserved_nested,
+            );
+            preserve_unmapped_nested(
+                obj.get("payload"),
+                "payload",
+                &mut metadata,
+                &mut preserved_nested,
+            );
+        }
+
+        if turn.annotations.is_object() {
+            // Source-owned fields remain intact even if they use our annotation key.
+            if let Some(original) = metadata.get("airlift").cloned() {
+                metadata["source_airlift"] = original;
+            }
+            metadata["airlift"] = turn.annotations;
         }
 
         let content_blocks = if turn.content_blocks.is_empty() {
@@ -155,7 +181,11 @@ fn canonical_hash(turn: &CanonicalTurn) -> String {
     });
     let mut hasher = Sha256::new();
     hasher.update(serde_json::to_vec(&value).unwrap_or_default());
-    hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
 }
 
 #[cfg(test)]
@@ -241,7 +271,9 @@ mod tests {
             role: Some("assistant".to_string()),
             content: Some("Reading the file.".to_string()),
             timestamp: Some("2026-05-29T18:00:12Z".to_string()),
-            tool_calls: vec![json!({"id": "toolu_01", "name": "Read", "input": {"file_path": "src/main.rs"}})],
+            tool_calls: vec![
+                json!({"id": "toolu_01", "name": "Read", "input": {"file_path": "src/main.rs"}}),
+            ],
             tool_results: vec![],
             ..Default::default()
         }];
